@@ -1,0 +1,148 @@
+cmake_minimum_required(VERSION 3.18)
+project(lggpu_rt LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_compile_options(-Wall -Wextra)
+
+option(LGGPU_RT_BUILD_SHARED "Build shared lggpu libraries alongside static" ON)
+option(LGGPU_RT_BUILD_TESTS "Build lggpu-rt smoke test binary" ON)
+option(LGGPU_RT_EMBED_ALL_KERNELS "Embed all .lgb kernels instead of allowlisted set" OFF)
+
+set(LGGPU_KERNEL_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/../pytorch-lg200/build-loongarch64/lggpu-kernels"
+    CACHE PATH "Directory containing precompiled .lgb LG200 kernel images")
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(OpenMP QUIET)
+find_package(Threads REQUIRED)
+
+set(GENERATED_KERNEL_C "${CMAKE_CURRENT_BINARY_DIR}/generated/lggpu_embedded_kernels.c")
+file(GLOB LGGPU_LGB_FILES "${LGGPU_KERNEL_DIR}/*.lgb")
+file(GLOB LGGPU_EXTRA_LGB_FILES "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.lgb")
+if(NOT LGGPU_LGB_FILES AND NOT LGGPU_EXTRA_LGB_FILES)
+    message(FATAL_ERROR "No .lgb files found in LGGPU_KERNEL_DIR=${LGGPU_KERNEL_DIR}")
+endif()
+
+set(EMBED_EXTRA_ARGS "")
+if(LGGPU_RT_EMBED_ALL_KERNELS)
+    set(EMBED_EXTRA_ARGS "--all")
+endif()
+
+add_custom_command(
+    OUTPUT "${GENERATED_KERNEL_C}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_kernels.py"
+            --kernel-dir "${LGGPU_KERNEL_DIR}"
+            --extra-dir "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+            --out "${GENERATED_KERNEL_C}"
+            ${EMBED_EXTRA_ARGS}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_kernels.py" ${LGGPU_LGB_FILES} ${LGGPU_EXTRA_LGB_FILES}
+    COMMENT "Embedding LG200 .lgb kernel images from ${LGGPU_KERNEL_DIR} + kernels/"
+    VERBATIM
+)
+
+set(LGGPU_RT_SOURCES
+    src/kcd/lggpu_kcd.c
+    src/kcd/lggpu_kcd_launch.c
+    src/transport_kcd.c
+    src/transport_userq.c
+    src/va_pool.cpp
+    src/kernel_registry.cpp
+    src/rt_core.cpp
+    "${GENERATED_KERNEL_C}"
+)
+
+set(LGGPU_BLAS_SOURCES
+    src/pack_lsx.cpp
+    src/op_gemv_i8.cpp
+    src/op_gemv_i4.cpp
+    src/op_gemv_q4k.cpp
+    src/op_gemv_q6k.cpp
+    src/op_gemm_i8.cpp
+    src/op_gemm_f32.cpp
+)
+
+add_library(lggpu_rt STATIC ${LGGPU_RT_SOURCES})
+target_include_directories(lggpu_rt
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/kcd
+)
+target_link_libraries(lggpu_rt PUBLIC Threads::Threads m)
+
+add_library(lggpu_blas STATIC ${LGGPU_BLAS_SOURCES})
+target_include_directories(lggpu_blas
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(lggpu_blas PUBLIC lggpu_rt)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(lggpu_blas PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if(LGGPU_RT_BUILD_SHARED)
+    add_library(lggpu_rt_shared SHARED ${LGGPU_RT_SOURCES})
+    set_target_properties(lggpu_rt_shared PROPERTIES OUTPUT_NAME lggpu_rt)
+    target_include_directories(lggpu_rt_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/kcd
+    )
+    target_link_libraries(lggpu_rt_shared PUBLIC Threads::Threads m)
+
+    add_library(lggpu_blas_shared SHARED ${LGGPU_BLAS_SOURCES})
+    set_target_properties(lggpu_blas_shared PROPERTIES OUTPUT_NAME lggpu_blas)
+    target_include_directories(lggpu_blas_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(lggpu_blas_shared PUBLIC lggpu_rt_shared)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(lggpu_blas_shared PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()
+
+if(LGGPU_RT_BUILD_TESTS)
+    add_executable(lggpu_rt_test tests/lggpu_rt_test.c)
+    target_link_libraries(lggpu_rt_test PRIVATE lggpu_blas lggpu_rt m)
+
+    add_executable(lggpu_pool_test tests/va_pool_test.cpp src/va_pool.cpp)
+    target_include_directories(lggpu_pool_test PRIVATE include src)
+    target_link_libraries(lggpu_pool_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_kernel_test tests/kernel_registry_test.cpp src/kernel_registry.cpp)
+    target_include_directories(lggpu_kernel_test PRIVATE include src)
+    target_link_libraries(lggpu_kernel_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_kcd_env_test
+        tests/kcd_env_test.c
+        src/kcd/lggpu_kcd.c
+        src/kcd/lggpu_kcd_launch.c)
+    target_include_directories(lggpu_kcd_env_test PRIVATE include src src/kcd)
+    target_link_libraries(lggpu_kcd_env_test PRIVATE Threads::Threads m)
+endif()
+
+include(GNUInstallDirs)
+install(TARGETS lggpu_rt lggpu_blas
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+if(LGGPU_RT_BUILD_SHARED)
+    install(TARGETS lggpu_rt_shared lggpu_blas_shared
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(FILES include/lggpu_rt.h include/lggpu_blas.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

@@ -1,0 +1,269 @@
+/* SPDX-License-Identifier: MIT */
+#include "rt_internal.h"
+#include "lggpu_blas.h"
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+extern "C" {
+struct lggpu_embedded_kernel_entry {
+    const char* name;
+    const unsigned char* data;
+    size_t size;
+};
+const lggpu_embedded_kernel_entry* lggpu_rt_embedded_table(size_t* out_count);
+}
+
+size_t lggpu_rt_embedded_kernel_count(void) {
+    size_t count = 0;
+    (void)lggpu_rt_embedded_table(&count);
+    return count;
+}
+
+namespace {
+
+enum RtInitState {
+    RT_INIT_UNSTARTED = 0,
+    RT_INIT_IN_PROGRESS = 1,
+    RT_INIT_READY = 2,
+    RT_INIT_FAILED = 3,
+};
+
+std::mutex g_rt_mu;
+/* The state is published after g_tr, g_drm_fd, the pools and g_last_err are
+ * fully written.  Readers that need those fields take an acquire load (or wait
+ * on g_rt_mu through lggpu_rt_init), so no field is read concurrently with the
+ * one-time initialisation. */
+std::atomic<int> g_init_state{RT_INIT_UNSTARTED};
+int g_init_rc = -ENODEV;
+int g_drm_fd = -1;
+const lggpu_transport_ops* g_tr = &g_lggpu_transport_kcd;
+std::string g_last_err;
+
+std::mutex g_hook_mu;
+std::vector<std::pair<lggpu_bo_free_hook, void*>> g_free_hooks;
+
+bool rt_ready(void) {
+    return g_init_state.load(std::memory_order_acquire) == RT_INIT_READY;
+}
+
+} // namespace
+
+int lggpu_rt_init(void) {
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    const int st = g_init_state.load(std::memory_order_acquire);
+    if (st == RT_INIT_READY || st == RT_INIT_FAILED) return g_init_rc;
+    g_init_state.store(RT_INIT_IN_PROGRESS, std::memory_order_relaxed);
+
+    const char* tr_env = std::getenv("LGGPU_TRANSPORT");
+    if (tr_env && std::strcmp(tr_env, "userq") == 0) {
+        g_tr = &g_lggpu_transport_userq;
+    } else {
+        g_tr = &g_lggpu_transport_kcd;
+    }
+
+    const char* node = std::getenv("LGGPU_DRM_NODE");
+    if (!node || !*node) node = "/dev/dri/renderD128";
+
+    g_drm_fd = ::open(node, O_RDWR);
+    if (g_drm_fd < 0) {
+        const int err = errno ? errno : ENOENT;
+        g_last_err = std::string("open(") + node + ") failed: " + std::strerror(err);
+        g_init_rc = -err;
+        g_init_state.store(RT_INIT_FAILED, std::memory_order_release);
+        return g_init_rc;
+    }
+
+    int rc = g_tr->init(g_drm_fd);
+    if (rc != 0) {
+        /* NEVER close(g_drm_fd) on prepare failure: loonggpu_vm_fini can block forever. */
+        g_last_err = std::string("transport(") + g_tr->name + ") init failed rc=" + std::to_string(rc);
+        g_init_rc = rc;
+        g_init_state.store(RT_INIT_FAILED, std::memory_order_release);
+        return g_init_rc;
+    }
+
+    lggpu_pool_init(g_tr, g_drm_fd);
+    g_init_rc = 0;
+    g_init_state.store(RT_INIT_READY, std::memory_order_release);
+    return 0;
+}
+
+bool lggpu_rt_is_live(void) {
+    int st = g_init_state.load(std::memory_order_acquire);
+    if (st != RT_INIT_READY && st != RT_INIT_FAILED) {
+        (void)lggpu_rt_init();
+        st = g_init_state.load(std::memory_order_acquire);
+    }
+    return st == RT_INIT_READY;
+}
+
+const char* lggpu_rt_last_error(void) {
+    const int st = g_init_state.load(std::memory_order_acquire);
+    if (st != RT_INIT_READY && st != RT_INIT_FAILED) return "";
+    return g_last_err.c_str();
+}
+
+int lggpu_rt_prime(void) {
+    int rc = lggpu_rt_init();
+    if (rc != 0) return rc;
+    return g_tr->prime();
+}
+
+void lggpu_rt_get_info(lggpu_rt_info* out) {
+    if (!out) return;
+    std::memset(out, 0, sizeof(*out));
+    out->drm_fd = -1;
+    int st = g_init_state.load(std::memory_order_acquire);
+    if (st != RT_INIT_READY && st != RT_INIT_FAILED) {
+        (void)lggpu_rt_init();
+        st = g_init_state.load(std::memory_order_acquire);
+    }
+    const lggpu_transport_ops* tr = g_tr;
+    out->transport = tr->kind;
+    out->live = (st == RT_INIT_READY);
+    out->drm_fd = g_drm_fd;
+    out->gpu_id = out->live ? tr->gpu_id() : 0u;
+    out->gpuvm_base = out->live ? tr->gpuvm_base() : 0ull;
+    lggpu_pool_gtt_stats(&out->gtt_bytes, &out->gtt_next_va, &out->gtt_free_bytes);
+    lggpu_vram_stats(&out->vram_chunk_bytes, &out->vram_used_bytes, &out->vram_chunks);
+    out->embedded_kernel_count = lggpu_rt_embedded_kernel_count();
+    out->embedded_fingerprint = lggpu_rt_embedded_fingerprint();
+}
+
+lggpu_bo* lggpu_rt_alloc_gtt(size_t bytes, bool zero_init) {
+    if (lggpu_rt_init() != 0) return nullptr;
+    return lggpu_pool_alloc_gtt(bytes, zero_init);
+}
+
+lggpu_bo* lggpu_rt_alloc_vram(size_t bytes) {
+    if (lggpu_rt_init() != 0) return nullptr;
+    return lggpu_vram_alloc(bytes);
+}
+
+lggpu_bo* lggpu_rt_alloc_preferred(size_t bytes, bool prefer_vram, bool zero_init) {
+    if (prefer_vram) {
+        if (lggpu_bo* v = lggpu_rt_alloc_vram(bytes)) {
+            /* zero_init covers the whole returned BO; VRAM sizes are rounded to
+             * the suballocation alignment and reused slices may be larger. */
+            if (zero_init) std::memset(v->cpu, 0, static_cast<size_t>(v->size));
+            return v;
+        }
+    }
+    return lggpu_rt_alloc_gtt(bytes, zero_init);
+}
+
+void lggpu_rt_register_free_hook(lggpu_bo_free_hook hook, void* user_data) {
+    if (!hook) return;
+    std::lock_guard<std::mutex> lk(g_hook_mu);
+    g_free_hooks.push_back({hook, user_data});
+}
+
+void lggpu_notify_bo_free(const void* cpu_lo, size_t size) {
+    std::vector<std::pair<lggpu_bo_free_hook, void*>> hooks;
+    {
+        std::lock_guard<std::mutex> lk(g_hook_mu);
+        hooks = g_free_hooks;
+    }
+    for (const auto& h : hooks) {
+        h.first(cpu_lo, size, h.second);
+    }
+    lggpu_blas_invalidate_range(cpu_lo, size);
+}
+
+void lggpu_rt_free_internal(lggpu_bo* bo) {
+    if (!bo) return;
+    if (lggpu_rt_bo_in_flight(bo)) {
+        lggpu_rt_sync();
+    }
+    if (bo->suballoc && bo->kind == LGGPU_MEM_VRAM) {
+        lggpu_vram_free_slice(bo);
+    } else {
+        lggpu_pool_free_gtt(bo);
+    }
+}
+
+void lggpu_rt_free(lggpu_bo* bo) {
+    if (!bo) return;
+    if (lggpu_rt_bo_in_flight(bo)) {
+        lggpu_rt_sync();
+    }
+    if (bo->cpu && bo->size) {
+        lggpu_notify_bo_free(bo->cpu, static_cast<size_t>(bo->size));
+    }
+    if (bo->suballoc && bo->kind == LGGPU_MEM_VRAM) {
+        lggpu_vram_free_slice(bo);
+    } else {
+        lggpu_pool_free_gtt(bo);
+    }
+}
+
+size_t lggpu_rt_release_free_list(void) {
+    return lggpu_pool_release_free_list();
+}
+
+int lggpu_rt_sync(void) {
+    if (!rt_ready()) return 0;
+    return g_tr->sync();
+}
+
+bool lggpu_rt_async_enabled(void) {
+    if (!rt_ready()) return false;
+    return g_tr->async_mode();
+}
+
+int lggpu_rt_acquire(void) {
+    const int rc = lggpu_rt_init();
+    if (rc != 0) return rc;
+    return g_tr->acquire();
+}
+
+void lggpu_rt_release(void) {
+    if (!rt_ready()) return;
+    g_tr->release();
+}
+
+int lggpu_rt_launch_run(const lggpu_launch_params* p) {
+    if (!rt_ready() || !p) return -EINVAL;
+    return g_tr->launch_run(p);
+}
+
+void lggpu_rt_set_slot(unsigned slot) {
+    if (!rt_ready()) return;
+    g_tr->set_slot(slot);
+}
+
+int lggpu_rt_launch_submit(const lggpu_launch_params* p) {
+    if (!rt_ready() || !p) return -EINVAL;
+    return g_tr->launch_submit(p);
+}
+
+int lggpu_rt_wait(void) {
+    if (!rt_ready()) return -ENODEV;
+    return g_tr->wait();
+}
+
+int lggpu_rt_wait_slot(unsigned slot) {
+    if (!rt_ready()) return -ENODEV;
+    return g_tr->wait_slot(slot);
+}
+
+bool lggpu_rt_bo_in_flight(const lggpu_bo* bo) {
+    if (!rt_ready() || !bo || bo->va == 0 || bo->size == 0) return false;
+    return g_tr->bo_in_flight(bo->va, bo->va + bo->size) != 0;
+}
+
+uint64_t lggpu_rt_slot_karg_va(unsigned slot) {
+    if (!rt_ready()) return 0ull;
+    const lggpu_transport_ops* tr = g_tr;
+    if (!tr->karg_va_slot) return 0ull;
+    return tr->karg_va_slot(slot);
+}
