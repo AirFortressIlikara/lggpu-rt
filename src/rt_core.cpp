@@ -65,14 +65,14 @@ int lggpu_rt_init(void) {
     if (st == RT_INIT_READY || st == RT_INIT_FAILED) return g_init_rc;
     g_init_state.store(RT_INIT_IN_PROGRESS, std::memory_order_relaxed);
 
-    const char* tr_env = std::getenv("LGGPU_TRANSPORT");
+    const char* tr_env = lggpu_rt_env_str("LGGPU_TRANSPORT");
     if (tr_env && std::strcmp(tr_env, "userq") == 0) {
         g_tr = &g_lggpu_transport_userq;
     } else {
         g_tr = &g_lggpu_transport_kcd;
     }
 
-    const char* node = std::getenv("LGGPU_DRM_NODE");
+    const char* node = lggpu_rt_env_str("LGGPU_DRM_NODE");
     if (!node || !*node) node = "/dev/dri/renderD128";
 
     g_drm_fd = ::open(node, O_RDWR);

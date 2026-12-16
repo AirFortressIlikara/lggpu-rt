@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "blas_internal.h"
 #include "lggpu_blas.h"
 #include "rt_internal.h"
 
@@ -23,15 +24,7 @@ struct FGemm32State {
 } g_f32;
 
 bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
-    if (*bo && *have >= want) return true;
-    if (*bo) lggpu_rt_free_internal(*bo);
-    *bo = lggpu_rt_alloc_gtt(want, false);
-    if (!*bo) {
-        *have = 0;
-        return false;
-    }
-    *have = want;
-    return true;
+    return lggpu_blas_ensure_bo(bo, have, want, 0u, nullptr, nullptr);
 }
 
 int64_t pick_fgemm32_kmax(int64_t kc) {

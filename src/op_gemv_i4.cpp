@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "blas_internal.h"
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.hpp"
 #include "rt_internal.h"
@@ -28,8 +29,8 @@ lggpu_bo* alloc_preferred_i4_with_relief(size_t bytes, bool prefer_vram) {
 }
 
 size_t pack_cap_bytes() {
-    static const size_t cached =
-        lggpu_rt_env_mb_bytes("LGGPU_PACK_CAP_MB", 10, 16, 1ll << 20, 1536ull << 20);
+    static const size_t cached = lggpu_blas_env_pack_cap_bytes(
+        "LGGPU_PACK_CAP_MB", nullptr, 1ll << 20, 1536ull << 20);
     return cached;
 }
 
@@ -44,14 +45,7 @@ int64_t pick_v13_tier(int64_t k) {
 }
 
 int max_gemv_i4_cl() {
-    static const int cached = []() -> int {
-        const char* s = std::getenv("LGGPU_GEMV_MAX_CL");
-        if (s && *s) {
-            if (s[0] == '1') return 1;
-            if (s[0] == '2') return 2;
-        }
-        return 4;
-    }();
+    static const int cached = lggpu_blas_gemv_max_cl(4, false);
     return cached;
 }
 
@@ -110,15 +104,7 @@ void rebuild_packs_i4_idx() {
 }
 
 bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
-    if (*bo && *have >= want) return true;
-    if (*bo) lggpu_rt_free_internal(*bo);
-    *bo = alloc_preferred_i4_with_relief(want, false);
-    if (!*bo) {
-        *have = 0;
-        return false;
-    }
-    *have = want;
-    return true;
+    return lggpu_blas_ensure_bo(bo, have, want, 0u, &trim_gemv_i4_cb, nullptr);
 }
 
 const PackEntryI4* get_packed_i4(const uint8_t* w, const float* s,
@@ -325,7 +311,7 @@ bool lggpu_gemv_i4(
 
     const int rc = lggpu_rt_launch_run(&lp);
     if (rc != 0) {
-        std::fprintf(stderr, "lggpu-rt: gemv_i4 launch rc=%d (n=%lld k=%lld)\n",
+        lggpu_rt_log(LGGPU_RT_LOG_ERROR, "lggpu-rt: gemv_i4 launch rc=%d (n=%lld k=%lld)\n",
                      rc, (long long)n, (long long)k);
         return false;
     }

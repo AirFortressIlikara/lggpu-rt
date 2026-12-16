@@ -1,28 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_blas.h"
-#include "rt_internal.h"
+#include "op_gemv_q_common.h"
 
 #include <lsxintrin.h>
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <list>
-#include <mutex>
-#include <unordered_map>
-#include <vector>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 namespace {
 
-constexpr int kMaxMulti = 4;
-constexpr uint32_t kMaxTiles = 16384u;
-constexpr size_t kCntBytes = 4096u;
+using lggpu_rt_detail::QGemvEngine;
+using lggpu_rt_detail::QGemvSegment;
+using lggpu_rt_detail::resolve_qgemv_row;
+
 constexpr size_t kRawBlockBytes = 210u; // sizeof(block_q6_K)
 
 #pragma pack(push, 1)
@@ -35,167 +25,13 @@ struct RawBlockQ6K {
 #pragma pack(pop)
 static_assert(sizeof(RawBlockQ6K) == kRawBlockBytes, "RawBlockQ6K size mismatch");
 
-inline size_t align64(size_t v) {
-    return (v + 63u) & ~size_t(63u);
-}
-
-inline float fp16_to_f32(uint16_t h) {
-    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
-    const uint32_t exp = (h >> 10) & 0x1fu;
-    const uint32_t mant = h & 0x03ffu;
-    uint32_t u = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            u = sign;
-        } else {
-            uint32_t m = mant;
-            int e = -14;
-            while ((m & 0x0400u) == 0) {
-                m <<= 1;
-                --e;
-            }
-            m &= 0x03ffu;
-            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-        }
-    } else if (exp == 31) {
-        u = sign | 0x7f800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-size_t pack_cap_bytes() {
-    static const size_t cap = []() -> size_t {
-        const char* s = lggpu_rt_env_str("LGGPU_PACK_CACHE_MB");
-        if (!s || !*s) s = lggpu_rt_env_str("LGGPU_WEIGHT_CACHE_MB");
-        return lggpu_rt_parse_mb_bytes(s, 10, 16, 1ll << 20, 1536ull << 20);
-    }();
-    return cap;
-}
-
-int64_t gemv_min_macs() {
-    static const int64_t cached =
-        lggpu_rt_env_i64("LGGPU_GEMV_MIN_MACS", 10, 0, INT64_MAX, 393216ll);
-    return cached;
-}
-
-void invalidate_gemv_q6k_cb(const void* cpu_lo, size_t size, void*);
-size_t trim_gemv_q6k_cb(size_t target_bytes, void*);
-
-std::once_flag g_q6k_hooks_once;
-void ensure_q6k_hooks() {
-    std::call_once(g_q6k_hooks_once, [] {
-        lggpu_rt_cache_register(&invalidate_gemv_q6k_cb, nullptr);
-        lggpu_rt_cache_register_trim(&trim_gemv_q6k_cb, nullptr);
-    });
-}
-
-lggpu_bo* alloc_preferred_q6k_with_relief(size_t bytes, bool prefer_vram) {
-    ensure_q6k_hooks();
-    return lggpu_rt_alloc_preferred_with_relief(bytes, prefer_vram, &trim_gemv_q6k_cb, nullptr);
-}
-
-struct Segment {
-    const void* ptr = nullptr;
-    int64_t n = 0;
-    size_t raw_bytes = 0;
-};
-
-struct CacheKey {
-    int64_t k = 0;
-    int count = 0;
-    const void* w[kMaxMulti] = {};
-    int64_t n[kMaxMulti] = {};
-
-    bool operator==(const CacheKey& o) const {
-        if (k != o.k || count != o.count) return false;
-        for (int i = 0; i < count; ++i) {
-            if (w[i] != o.w[i] || n[i] != o.n[i]) return false;
-        }
-        return true;
-    }
-};
-
-struct CacheKeyHash {
-    size_t operator()(const CacheKey& k) const {
-        size_t h = std::hash<int64_t>()(k.k) ^ (static_cast<size_t>(k.count) * 0x9e3779b97f4a7c15ull);
-        for (int i = 0; i < k.count; ++i) {
-            h ^= std::hash<const void*>()(k.w[i]) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-            h ^= std::hash<int64_t>()(k.n[i]) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        }
-        return h;
-    }
-};
-
-struct CacheEntry {
-    CacheKey key;
-    int64_t n_total = 0;
-    int64_t np = 0;
-    int64_t sbs = 0;
-    lggpu_bo* bo = nullptr;
-    size_t sc_off = 0;
-    size_t d_off = 0;
-    size_t total_bytes = 0;
-    Segment segs[kMaxMulti] = {};
-    std::list<CacheKey>::iterator lru_it;
-};
-
-struct Q6KState {
-    std::mutex mu;
-    const lggpu_kernel_image* img = nullptr;
-    const lggpu_kernel_image* img_sk = nullptr;
-    std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> map;
-    std::list<CacheKey> lru;
-    size_t total_bytes = 0;
-    lggpu_bo* work_bo = nullptr;
-    size_t work_cap = 0;
-};
-
-Q6KState g_q6k;
-
-void free_entry_bos(const CacheEntry& e) {
-    if (e.bo) lggpu_rt_free_internal(e.bo);
-}
-
-void evict_if_needed_locked(size_t incoming) {
-    const size_t cap = pack_cap_bytes();
-    while (!g_q6k.lru.empty() && g_q6k.total_bytes + incoming > cap) {
-        CacheKey victim = g_q6k.lru.back();
-        g_q6k.lru.pop_back();
-        auto it = g_q6k.map.find(victim);
-        if (it != g_q6k.map.end()) {
-            g_q6k.total_bytes -= it->second.total_bytes;
-            free_entry_bos(it->second);
-            g_q6k.map.erase(it);
-        }
-    }
-}
-
-bool resolve_row(const Segment* segs, int count, int64_t col, const RawBlockQ6K** out_row, int64_t sbs) {
-    int64_t off = col;
-    for (int i = 0; i < count; ++i) {
-        if (off < segs[i].n) {
-            const auto* base = static_cast<const RawBlockQ6K*>(segs[i].ptr);
-            *out_row = base + off * sbs;
-            return true;
-        }
-        off -= segs[i].n;
-    }
-    return false;
-}
-
 void pack_q6k_weights(
-    const Segment* segs,
+    const QGemvSegment* segs,
     int count,
     int64_t n_total,
     int64_t np,
     int64_t sbs,
-    uint32_t* w_dst,
-    int8_t* sc_dst,
-    float* d_dst) {
+    uint32_t* w_dst) {
     const int64_t tiles = np / 32;
     const int64_t work_items = sbs * tiles;
 
@@ -217,12 +53,12 @@ void pack_q6k_weights(
         for (int c = 0; c < 32; ++c) {
             const int64_t col = tile * 32 + c;
             const RawBlockQ6K* row = nullptr;
-            if (col < n_total && resolve_row(segs, count, col, &row, sbs)) {
+            if (col < n_total && resolve_qgemv_row(segs, count, col, &row, sbs)) {
                 const RawBlockQ6K& blk = row[sbk];
                 blk_col[c] = &blk;
                 std::memcpy(sc_h0 + static_cast<size_t>(c) * 8u, blk.scales + 0, 8);
                 std::memcpy(sc_h1 + static_cast<size_t>(c) * 8u, blk.scales + 8, 8);
-                d_tile[c] = fp16_to_f32(blk.d);
+                d_tile[c] = lggpu_blas_fp16_to_f32(blk.d);
             } else {
                 blk_col[c] = nullptr;
                 std::memset(sc_h0 + static_cast<size_t>(c) * 8u, 0, 8);
@@ -243,8 +79,6 @@ void pack_q6k_weights(
         //     b1 (16..31): ql_h[16..31]>>4,  (qh_h[16..31]>>4)&3
         //     b2 (32..47): ql_h[32..47]>>4,  (qh_h[0..15]>>6)&3
         //     b3 (48..63): ql_h[48..63]>>4,  (qh_h[16..31]>>6)&3
-        (void)sc_dst;
-        (void)d_dst;
         for (int g = 0; g < 4; ++g) {
             const int h = g >> 1;
             const int upper_nib = g & 1;
@@ -363,87 +197,54 @@ void quantize_x_q8k_q6k(
     }
 }
 
-bool ensure_work_bo_locked(size_t need_bytes) {
-    if (g_q6k.work_bo && g_q6k.work_cap >= need_bytes) return true;
-    if (g_q6k.work_bo) {
-        lggpu_rt_free_internal(g_q6k.work_bo);
-        g_q6k.work_bo = nullptr;
-        g_q6k.work_cap = 0;
-    }
-    const size_t alloc_sz = std::max(need_bytes, size_t(128u << 10));
-    g_q6k.work_bo = lggpu_rt_alloc_gtt(alloc_sz, false);
-    if (!g_q6k.work_bo) return false;
-    g_q6k.work_cap = alloc_sz;
-    return true;
-}
+struct Q6KTraits {
+    static constexpr const char* kKernel = "gemv_q6k_8816.lgb";
+    static constexpr const char* kKernelSk = "gemv_q6k_8816_sk.lgb";
+    static constexpr const char* kLogName = "gemv_q6k";
+    static constexpr size_t kRawBlockBytes = ::kRawBlockBytes;
+    static constexpr size_t kArg1Off = 0u;
+    static constexpr size_t kArg2Off = 0u;
 
-void invalidate_gemv_q6k_cb(const void* cpu_lo, size_t size, void*) {
-    if (!cpu_lo || size == 0) return;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(cpu_lo);
-    const uintptr_t hi = lo + static_cast<uintptr_t>(size);
-    std::lock_guard<std::mutex> lk(g_q6k.mu);
-    for (auto it = g_q6k.map.begin(); it != g_q6k.map.end();) {
-        bool hit = false;
-        for (int i = 0; i < it->second.key.count; ++i) {
-            const uintptr_t s_lo = reinterpret_cast<uintptr_t>(it->second.segs[i].ptr);
-            const uintptr_t s_hi = s_lo + static_cast<uintptr_t>(it->second.segs[i].raw_bytes);
-            if (!(s_hi <= lo || s_lo >= hi)) {
-                hit = true;
-                break;
-            }
-        }
-        if (hit) {
-            g_q6k.total_bytes -= it->second.total_bytes;
-            g_q6k.lru.erase(it->second.lru_it);
-            free_entry_bos(it->second);
-            it = g_q6k.map.erase(it);
-        } else {
-            ++it;
-        }
+    static size_t packed_bytes(int64_t tiles, int64_t sbs) {
+        return lggpu_blas_align64(static_cast<size_t>(sbs) * static_cast<size_t>(tiles) * 424u * 16u);
     }
-}
 
-size_t trim_gemv_q6k_cb(size_t target_bytes, void*) {
-    std::unique_lock<std::mutex> lk(g_q6k.mu, std::try_to_lock);
-    if (!lk.owns_lock()) return 0;
-    size_t freed = 0;
-    while (!g_q6k.lru.empty() && freed < target_bytes) {
-        CacheKey victim = g_q6k.lru.back();
-        g_q6k.lru.pop_back();
-        auto it = g_q6k.map.find(victim);
-        if (it != g_q6k.map.end()) {
-            freed += it->second.total_bytes;
-            g_q6k.total_bytes -= it->second.total_bytes;
-            free_entry_bos(it->second);
-            g_q6k.map.erase(it);
-        }
+    static size_t xsum_bytes(int64_t sbs) {
+        return lggpu_blas_align64(static_cast<size_t>(sbs) * 16u * 4u);
     }
-    return freed;
-}
+
+    static void pack_weights(
+        const QGemvSegment* segs,
+        int count,
+        int64_t n_total,
+        int64_t np,
+        int64_t sbs,
+        uint8_t* dst) {
+        pack_q6k_weights(segs, count, n_total, np, sbs, reinterpret_cast<uint32_t*>(dst));
+    }
+
+    static void quantize_x(
+        const float* x,
+        int64_t sbs,
+        uint64_t* xq64,
+        int32_t* xsum,
+        float* xd) {
+        quantize_x_q8k_q6k(x, sbs, xq64, xsum, xd);
+    }
+};
+
+QGemvEngine<Q6KTraits> g_q6k;
 
 } // namespace
 
 void lggpu_internal_clear_gemv_q6k(void) {
-    std::lock_guard<std::mutex> lk(g_q6k.mu);
-    for (auto& kv : g_q6k.map) {
-        free_entry_bos(kv.second);
-    }
-    g_q6k.map.clear();
-    g_q6k.lru.clear();
-    g_q6k.total_bytes = 0;
-    if (g_q6k.work_bo) {
-        lggpu_rt_free_internal(g_q6k.work_bo);
-        g_q6k.work_bo = nullptr;
-        g_q6k.work_cap = 0;
-    }
+    g_q6k.clear();
 }
 
 extern "C" {
 
 bool lggpu_gemv_q6k_preferred(int64_t n, int64_t k) {
-    if (n <= 0 || k <= 0 || (k % 256) != 0) return false;
-    if ((n + 31) / 32 > static_cast<int64_t>(kMaxTiles)) return false;
-    return (n * k) >= gemv_min_macs();
+    return QGemvEngine<Q6KTraits>::preferred(n, k);
 }
 
 bool lggpu_gemv_q6k_multi(
@@ -454,237 +255,7 @@ bool lggpu_gemv_q6k_multi(
     const float* x,
     float* const* y_list,
     const float* const* bias_list) {
-    if (count <= 0 || count > kMaxMulti || !n_list || !w_q6k_list || !x || !y_list) return false;
-    if (k <= 0 || (k % 256) != 0) return false;
-    int64_t n_total = 0;
-    for (int i = 0; i < count; ++i) {
-        if (n_list[i] <= 0 || !w_q6k_list[i] || !y_list[i]) return false;
-        n_total += n_list[i];
-    }
-    const int64_t tiles = (n_total + 31) / 32;
-    if (tiles <= 0 || tiles > static_cast<int64_t>(kMaxTiles)) return false;
-    const int64_t np = tiles * 32;
-    const int64_t sbs = k / 256;
-
-    uint32_t split_shift = 0u;
-    if (const char* env_sk = std::getenv("LGGPU_Q_SPLIT_K")) {
-        long v = std::strtol(env_sk, nullptr, 10);
-        if (v >= 4) split_shift = 2u;
-        else if (v >= 2) split_shift = 1u;
-    } else if (tiles <= 48 && sbs >= 6) {
-        split_shift = 1u;
-    }
-    while (split_shift > 0u && ((1u << split_shift) > static_cast<uint32_t>(sbs) ||
-           static_cast<uint64_t>(tiles) * (1u << split_shift) > kMaxTiles)) {
-        --split_shift;
-    }
-    const uint32_t split_k = 1u << split_shift;
-
-    if (lggpu_rt_init() != 0) return false;
-    if (lggpu_rt_prime() != 0) return false;
-
-    CacheKey key{};
-    key.k = k;
-    key.count = count;
-    for (int i = 0; i < count; ++i) {
-        key.w[i] = w_q6k_list[i];
-        key.n[i] = n_list[i];
-    }
-
-    const lggpu_kernel_image* img = nullptr;
-    uint64_t w_base_va = 0;
-    size_t sc_off = 0, d_off = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_q6k.mu);
-        const lggpu_kernel_image*& slot = (split_shift > 0u) ? g_q6k.img_sk : g_q6k.img;
-        if (!slot) {
-            slot = lggpu_rt_load_kernel(split_shift > 0u ? "gemv_q6k_8816_sk.lgb" : "gemv_q6k_8816.lgb");
-            if (!slot) return false;
-        }
-        img = slot;
-        auto it = g_q6k.map.find(key);
-        if (it != g_q6k.map.end()) {
-            g_q6k.lru.splice(g_q6k.lru.begin(), g_q6k.lru, it->second.lru_it);
-            w_base_va = it->second.bo->va;
-            sc_off = it->second.sc_off;
-            d_off = it->second.d_off;
-        }
-    }
-
-    if (w_base_va == 0) {
-        const size_t w_bytes = align64(static_cast<size_t>(sbs) * static_cast<size_t>(tiles) * 424u * 16u);
-        const size_t tot = w_bytes;
-        const bool prefer_vram = !lggpu_env_flag("LGGPU_NO_VRAM_PACK", false);
-
-        lggpu_bo* bo = alloc_preferred_q6k_with_relief(tot, prefer_vram);
-        if (!bo) return false;
-
-        Segment segs[kMaxMulti]{};
-        for (int i = 0; i < count; ++i) {
-            segs[i].ptr = w_q6k_list[i];
-            segs[i].n = n_list[i];
-            segs[i].raw_bytes = static_cast<size_t>(n_list[i]) * static_cast<size_t>(sbs) * kRawBlockBytes;
-        }
-        uint8_t* p_base = static_cast<uint8_t*>(bo->cpu);
-        pack_q6k_weights(segs, count, n_total, np, sbs, reinterpret_cast<uint32_t*>(p_base), nullptr, nullptr);
-        if (bo->kind == LGGPU_MEM_VRAM) {
-            __sync_synchronize();
-        }
-
-        std::lock_guard<std::mutex> lk(g_q6k.mu);
-        auto it = g_q6k.map.find(key);
-        if (it != g_q6k.map.end()) {
-            lggpu_rt_free_internal(bo);
-            g_q6k.lru.splice(g_q6k.lru.begin(), g_q6k.lru, it->second.lru_it);
-            w_base_va = it->second.bo->va;
-            sc_off = it->second.sc_off;
-            d_off = it->second.d_off;
-        } else {
-            evict_if_needed_locked(tot);
-            g_q6k.lru.push_front(key);
-            CacheEntry entry{};
-            entry.key = key;
-            entry.n_total = n_total;
-            entry.np = np;
-            entry.sbs = sbs;
-            entry.bo = bo;
-            entry.sc_off = 0;
-            entry.d_off = 0;
-            entry.total_bytes = tot;
-            for (int i = 0; i < count; ++i) entry.segs[i] = segs[i];
-            entry.lru_it = g_q6k.lru.begin();
-            g_q6k.total_bytes += tot;
-            g_q6k.map.emplace(key, entry);
-            w_base_va = bo->va;
-            sc_off = 0;
-            d_off = 0;
-        }
-    }
-
-    const size_t xq_off = 0u;
-    const size_t xsum_off = align64(static_cast<size_t>(sbs) * 256u);
-    const size_t xd_off = align64(xsum_off + static_cast<size_t>(sbs) * 16u * 4u);
-    const size_t y_off = align64(xd_off + static_cast<size_t>(sbs) * 4u);
-    const size_t cnt_off = align64(y_off + static_cast<size_t>(split_k) * static_cast<size_t>(np) * 4u);
-    const size_t work_need = cnt_off + kCntBytes;
-
-    std::lock_guard<std::mutex> lk(g_q6k.mu);
-    if (!ensure_work_bo_locked(work_need)) return false;
-
-    uint8_t* wcpu = static_cast<uint8_t*>(g_q6k.work_bo->cpu);
-    const uint64_t wva = g_q6k.work_bo->va;
-
-    quantize_x_q8k_q6k(
-        x, sbs,
-        reinterpret_cast<uint64_t*>(wcpu + xq_off),
-        reinterpret_cast<int32_t*>(wcpu + xsum_off),
-        reinterpret_cast<float*>(wcpu + xd_off));
-
-    uint32_t* cnt32 = reinterpret_cast<uint32_t*>(wcpu + cnt_off);
-    for (int l = 0; l < 32; ++l) {
-        cnt32[320 + l * 8] = 0u;
-    }
-
-    const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
-    const uint32_t ka_bytes = ka_hdr + 16u;
-    if (ka_bytes > 512u) return false;
-    uint8_t ka[512];
-    std::memset(ka, 0, ka_bytes);
-
-    uint32_t n_off = 0, np_off = 0, sbs_off = 0, split_off = 0;
-    const uint32_t argc = lggpu_rt_kernel_arg_count(img);
-    for (uint32_t i = 0; i < argc; ++i) {
-        lggpu_kernel_arg_desc ad{};
-        if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka_bytes) return false;
-        if (ad.kind == 1) {
-            uint64_t va = 0;
-            switch (i) {
-                case 0: va = w_base_va; break;
-                case 1: va = w_base_va + sc_off; break;
-                case 2: va = w_base_va + d_off; break;
-                case 3: va = wva + xq_off; break;
-                case 4: va = wva + xsum_off; break;
-                case 5: va = wva + xd_off; break;
-                case 6: va = wva + y_off; break;
-                default: va = wva + cnt_off; break;
-            }
-            std::memcpy(ka + ad.off, &va, 8);
-        } else if (i == 8) {
-            n_off = ad.off;
-        } else if (i == 9) {
-            np_off = ad.off;
-        } else if (i == 10) {
-            sbs_off = ad.off;
-        } else if (i == 11) {
-            split_off = ad.off;
-        }
-    }
-    const uint32_t n32 = static_cast<uint32_t>(n_total);
-    const uint32_t np32 = static_cast<uint32_t>(np);
-    const uint32_t sbs32 = static_cast<uint32_t>(sbs);
-    std::memcpy(ka + n_off, &n32, 4);
-    std::memcpy(ka + np_off, &np32, 4);
-    std::memcpy(ka + sbs_off, &sbs32, 4);
-    std::memcpy(ka + split_off, &split_shift, 4);
-
-    const uint32_t wg_x = 32u;
-    const uint32_t items = static_cast<uint32_t>(tiles * split_k * 32u);
-    lggpu_rt_write_record(ka, ka_hdr - 100u, items, 1u, wg_x);
-
-    lggpu_launch_params lp{};
-    lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);
-    lp.sgpr = lggpu_rt_kernel_sgpr(img);
-    lp.vgpr = lggpu_rt_kernel_vgpr(img);
-    lp.lds = 512u;
-    lp.kernarg = ka;
-    lp.kernarg_size = ka_bytes;
-    lp.grid[0] = items;
-    lp.grid[1] = 1;
-    lp.grid[2] = 1;
-    lp.wg[0] = wg_x;
-    lp.wg[1] = 1;
-    lp.wg[2] = 1;
-    lp.skip_sm_zero = true;
-
-    const int rc = lggpu_rt_launch_run(&lp);
-    if (rc != 0) {
-        std::fprintf(stderr, "lggpu-rt: gemv_q6k launch rc=%d (n=%lld k=%lld)\n",
-                     rc, (long long)n_total, (long long)k);
-        return false;
-    }
-
-    const float* y_src = reinterpret_cast<const float*>(wcpu + y_off);
-    int64_t row_off = 0;
-    for (int i = 0; i < count; ++i) {
-        const int64_t ni = n_list[i];
-        if (split_k == 1u) {
-            std::memcpy(y_list[i], y_src + row_off, static_cast<size_t>(ni) * 4u);
-        } else {
-            float* dst = y_list[i];
-            const float* p0 = y_src + row_off;
-            const float* p1 = p0 + np;
-            int64_t j = 0;
-            for (; j + 4 <= ni; j += 4) {
-                v4f sum = load_v4f(p0 + j) + load_v4f(p1 + j);
-                for (uint32_t p = 2u; p < split_k; ++p) {
-                    sum += load_v4f(y_src + static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j);
-                }
-                std::memcpy(dst + j, &sum, 16);
-            }
-            for (; j < ni; ++j) {
-                float sum = p0[j] + p1[j];
-                for (uint32_t p = 2u; p < split_k; ++p) {
-                    sum += y_src[static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j];
-                }
-                dst[j] = sum;
-            }
-        }
-        if (bias_list && bias_list[i]) {
-            lggpu_add_bias_rows_strided_f32(y_list[i], ni, bias_list[i], 1, ni);
-        }
-        row_off += ni;
-    }
-    return true;
+    return g_q6k.run_multi(count, n_list, k, w_q6k_list, x, y_list, bias_list);
 }
 
 bool lggpu_gemv_q6k(

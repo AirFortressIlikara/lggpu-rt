@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "blas_internal.h"
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.hpp"
 #include "lggpu_rt_host.h"
@@ -34,8 +35,8 @@ void ensure_w_ver_hook() {
 }
 
 size_t pack_cap_bytes() {
-    static const size_t cached = lggpu_rt_env_mb_bytes(
-        "LGGPU_PACK_CAP_MB", 10, 16, 16384, 1536ull << 20);
+    static const size_t cached = lggpu_blas_env_pack_cap_bytes(
+        "LGGPU_PACK_CAP_MB", nullptr, 16384, 1536ull << 20);
     return cached;
 }
 
@@ -50,15 +51,7 @@ int64_t pick_v12_tier(int64_t k) {
 }
 
 int max_gemv_i8_cl() {
-    static const int cached = []() -> int {
-        const char* s = std::getenv("LGGPU_GEMV_MAX_CL");
-        if (s && *s) {
-            if (s[0] == '1') return 1;
-            if (s[0] == '2') return 2;
-            if (s[0] == '4') return 4;
-        }
-        return 2;
-    }();
+    static const int cached = lggpu_blas_gemv_max_cl(2, true);
     return cached;
 }
 
@@ -125,15 +118,7 @@ void rebuild_packs_i8_idx() {
 }
 
 int64_t gemv_min_macs() {
-    static const int64_t cached = []() -> int64_t {
-        const char* s = std::getenv("LGGPU_GEMV_MIN_MACS");
-        if (s && *s) {
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (end && *end == '\0' && v >= 0) return static_cast<int64_t>(v);
-        }
-        return 524288ll; /* 512K MACs: keeps 512x1024+ on GPU, skips tiny N=16/64 ops */
-    }();
+    static const int64_t cached = lggpu_blas_gemv_min_macs(524288ll);
     return cached;
 }
 
@@ -142,15 +127,7 @@ lggpu_bo* alloc_preferred_i8_with_relief(size_t bytes, bool prefer_vram) {
 }
 
 bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
-    if (*bo && *have >= want) return true;
-    if (*bo) lggpu_rt_free_internal(*bo);
-    *bo = alloc_preferred_i8_with_relief(want, false);
-    if (!*bo) {
-        *have = 0;
-        return false;
-    }
-    *have = want;
-    return true;
+    return lggpu_blas_ensure_bo(bo, have, want, 0u, &trim_gemv_i8_cb, nullptr);
 }
 
 const lggpu_bo* get_packed_i8(const int8_t* w, const float* s,
@@ -458,7 +435,7 @@ bool lggpu_gemv_i8(
 
     const int rc = lggpu_rt_launch_run(&lp);
     if (rc != 0) {
-        std::fprintf(stderr, "lggpu-rt: gemv_i8 launch rc=%d (n=%lld k=%lld)\n",
+        lggpu_rt_log(LGGPU_RT_LOG_ERROR, "lggpu-rt: gemv_i8 launch rc=%d (n=%lld k=%lld)\n",
                      rc, (long long)n, (long long)k);
         return false;
     }
