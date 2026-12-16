@@ -125,6 +125,14 @@ int main(void) {
     CHECK(lggpu_blas_gemv_batch_slots(15) == 2u, "batch_slots env=2");
     unsetenv("LGGPU_GEMV_BATCH_SLOTS");
 
+    unsetenv("LGGPU_GEMM_SLOTS");
+    CHECK(lggpu_blas_gemm_slots(4) == 4u, "gemm_slots default=4");
+    setenv("LGGPU_GEMM_SLOTS", "8", 1);
+    CHECK(lggpu_blas_gemm_slots(4) == 8u, "gemm_slots env=8");
+    setenv("LGGPU_GEMM_SLOTS", "99", 1);
+    CHECK(lggpu_blas_gemm_slots(4) == 4u, "gemm_slots out-of-range falls back to default");
+    unsetenv("LGGPU_GEMM_SLOTS");
+
     lggpu_rt_detail::AsyncSlotTracker tracker;
     CHECK(!tracker.is_armed(0), "tracker initially unarmed");
     CHECK(!tracker.mark_armed(LGGPU_RT_RING_SLOTS), "tracker rejects out-of-range slot");

@@ -3,6 +3,7 @@
 #define LGGPU_RT_BLAS_INTERNAL_H
 
 #include "lggpu_blas.h"
+#include "lggpu_rt_sync.hpp"
 #include "rt_internal.h"
 
 #include <algorithm>
@@ -233,100 +234,36 @@ inline unsigned lggpu_blas_gemv_batch_slots(int64_t m) {
     return static_cast<unsigned>(n);
 }
 
+inline unsigned lggpu_blas_gemm_slots(int64_t default_slots) {
+    const int64_t cfg = lggpu_rt_env_i64(
+        "LGGPU_GEMM_SLOTS", 10, 1, static_cast<int64_t>(LGGPU_RT_RING_SLOTS),
+        std::min<int64_t>(default_slots, static_cast<int64_t>(LGGPU_RT_RING_SLOTS)));
+    return static_cast<unsigned>(std::max<int64_t>(1, cfg));
+}
+
 namespace lggpu_rt_detail {
 
-struct AsyncSlotTracker {
-    bool armed[LGGPU_RT_RING_SLOTS] = {};
-    unsigned fifo[LGGPU_RT_RING_SLOTS] = {};
-    unsigned head = 0;
-    unsigned count = 0;
+using AsyncSlotTracker = ::lggpu::rt::sync::AsyncSlotTracker;
 
-    bool is_armed(unsigned slot) const {
-        return slot < LGGPU_RT_RING_SLOTS && armed[slot];
+struct RuntimeRingOps {
+    static bool acquire() {
+        return lggpu_rt_acquire() == 0;
     }
-
-    bool mark_armed(unsigned slot) {
-        if (slot >= LGGPU_RT_RING_SLOTS || armed[slot] || count >= LGGPU_RT_RING_SLOTS) {
-            return false;
-        }
-        armed[slot] = true;
-        fifo[(head + count) % LGGPU_RT_RING_SLOTS] = slot;
-        ++count;
-        return true;
+    static void release() {
+        lggpu_rt_release();
     }
-
-    void mark_disarmed(unsigned slot) {
-        if (slot >= LGGPU_RT_RING_SLOTS || !armed[slot]) return;
-        armed[slot] = false;
-        while (count > 0 && !armed[fifo[head]]) {
-            head = (head + 1u) % LGGPU_RT_RING_SLOTS;
-            --count;
-        }
+    static void set_slot(unsigned slot) {
+        lggpu_rt_set_slot(slot);
     }
-
-    bool pop_oldest_armed(unsigned* out_slot) {
-        while (count > 0) {
-            const unsigned s = fifo[head];
-            head = (head + 1u) % LGGPU_RT_RING_SLOTS;
-            --count;
-            if (armed[s]) {
-                armed[s] = false;
-                if (out_slot) *out_slot = s;
-                return true;
-            }
-        }
-        return false;
+    static bool wait_slot(unsigned slot) {
+        return lggpu_rt_wait_slot(slot) == 0;
+    }
+    static bool submit(const lggpu_launch_params* lp) {
+        return lp && lggpu_rt_launch_submit(lp) == 0;
     }
 };
 
-class AsyncRingGuard {
-public:
-    AsyncRingGuard() = default;
-    AsyncRingGuard(const AsyncRingGuard&) = delete;
-    AsyncRingGuard& operator=(const AsyncRingGuard&) = delete;
-
-    ~AsyncRingGuard() {
-        unsigned s = 0;
-        while (tracker_.pop_oldest_armed(&s)) {
-            if (held_) (void)lggpu_rt_wait_slot(s);
-        }
-        if (held_) {
-            lggpu_rt_set_slot(0u);
-            lggpu_rt_release();
-            held_ = false;
-        }
-    }
-
-    bool acquire() {
-        if (held_) return true;
-        if (lggpu_rt_acquire() != 0) return false;
-        held_ = true;
-        return true;
-    }
-
-    bool wait_slot(unsigned slot) {
-        const unsigned s = slot % LGGPU_RT_RING_SLOTS;
-        if (!tracker_.is_armed(s)) return true;
-        tracker_.mark_disarmed(s);
-        return lggpu_rt_wait_slot(s) == 0;
-    }
-
-    bool submit_slot(unsigned slot, const lggpu_launch_params* lp) {
-        const unsigned s = slot % LGGPU_RT_RING_SLOTS;
-        if (!held_ || !lp) return false;
-        lggpu_rt_set_slot(s);
-        if (lggpu_rt_launch_submit(lp) != 0) return false;
-        return tracker_.mark_armed(s);
-    }
-
-    bool pop_oldest_armed(unsigned* out_slot) {
-        return tracker_.pop_oldest_armed(out_slot);
-    }
-
-private:
-    AsyncSlotTracker tracker_;
-    bool held_ = false;
-};
+using AsyncRingGuard = ::lggpu::rt::sync::AsyncRingGuardT<RuntimeRingOps, LGGPU_RT_RING_SLOTS>;
 
 } // namespace lggpu_rt_detail
 

@@ -369,6 +369,91 @@ static int test_gemm_w8a8_outlier(void) {
     return (cos > 0.9999) ? 0 : 1;
 }
 
+static int test_gemm_w8a8_k8960(void) {
+    const int64_t M = 64, N = 64, K = 8960; /* 5 K-chunks (>4 slots) */
+    float* A = (float*)malloc((size_t)(M * K) * sizeof(float));
+    int8_t* W = (int8_t*)malloc((size_t)(N * K));
+    float* WS = (float*)malloc((size_t)N * sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+    float* O_ref = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* O_gpu = (float*)calloc((size_t)(M * N), sizeof(float));
+
+    uint32_t rng = 0x13579bdfu;
+    for (int64_t i = 0; i < M * K; ++i) A[i] = rand_f(&rng, 0.5f);
+    for (int64_t i = 0; i < N * K; ++i) W[i] = (int8_t)((int32_t)(xorshift32(&rng) % 101) - 50);
+    for (int64_t i = 0; i < N; ++i) {
+        WS[i] = 0.01f + fabsf(rand_f(&rng, 0.04f));
+        bias[i] = rand_f(&rng, 0.25f);
+    }
+
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k) acc += (double)A[m * K + k] * ((double)W[n * K + k] * (double)WS[n]);
+            O_ref[m * N + n] = (float)(acc + bias[n]);
+        }
+    }
+
+    int rc = 0;
+    if (!lggpu_gemm_w8a8(M, N, K, A, W, WS, O_gpu, bias, 0, true)) {
+        fprintf(stderr, "FAIL gemm_w8a8_k8960 returned false\n");
+        rc = 1;
+    } else {
+        double cos = cosine_f32(O_ref, O_gpu, (size_t)(M * N));
+        printf("gemm_w8a8 64x64x8960: cos=%.7f\n", cos);
+        if (!(cos > 0.999)) rc = 1;
+    }
+
+    lggpu_blas_invalidate_range(W, (size_t)(N * K));
+    free(A); free(W); free(WS); free(bias); free(O_ref); free(O_gpu);
+    return rc;
+}
+
+static int test_gemm_w4a8_k3584(void) {
+    const int64_t M = 64, N = 64, K = 3584, GS = 128; /* 2 K-chunks for w4a8 */
+    const int64_t groups = K / GS;
+    float* A = (float*)malloc((size_t)(M * K) * sizeof(float));
+    uint8_t* W = (uint8_t*)malloc((size_t)(N * K / 2));
+    float* WS = (float*)malloc((size_t)(N * groups) * sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+    float* O_ref = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* O_gpu = (float*)calloc((size_t)(M * N), sizeof(float));
+
+    uint32_t rng = 0x24681357u;
+    for (int64_t i = 0; i < M * K; ++i) A[i] = rand_f(&rng, 0.5f);
+    for (int64_t i = 0; i < N * K / 2; ++i) W[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+    for (int64_t i = 0; i < N * groups; ++i) WS[i] = 0.01f + fabsf(rand_f(&rng, 0.04f));
+    for (int64_t i = 0; i < N; ++i) bias[i] = rand_f(&rng, 0.25f);
+
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = bias[n];
+            for (int64_t k = 0; k < K; ++k) {
+                uint8_t packed = W[n * (K / 2) + (k / 2)];
+                int32_t q = (k & 1) ? (int32_t)(packed >> 4) : (int32_t)(packed & 0x0f);
+                if (q >= 8) q -= 16;
+                float wv = (float)q * WS[n * groups + (k / GS)];
+                acc += (double)A[m * K + k] * (double)wv;
+            }
+            O_ref[m * N + n] = (float)acc;
+        }
+    }
+
+    int rc = 0;
+    if (!lggpu_gemm_w4a8(M, N, K, GS, A, W, WS, O_gpu, bias, 0, true)) {
+        fprintf(stderr, "FAIL gemm_w4a8_k3584 returned false\n");
+        rc = 1;
+    } else {
+        double cos = cosine_f32(O_ref, O_gpu, (size_t)(M * N));
+        printf("gemm_w4a8 64x64x3584: cos=%.7f\n", cos);
+        if (!(cos > 0.998)) rc = 1;
+    }
+
+    lggpu_blas_invalidate_range(W, (size_t)(N * K / 2));
+    free(A); free(W); free(WS); free(bias); free(O_ref); free(O_gpu);
+    return rc;
+}
+
 static uint16_t f32_to_f16_rt(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -1024,7 +1109,9 @@ int main(void) {
     rc |= test_gemv_q6k_batch();
     rc |= test_gemm_w8a8();
     rc |= test_gemm_w8a8_k5120();
+    rc |= test_gemm_w8a8_k8960();
     rc |= test_gemm_w8a8_outlier();
+    rc |= test_gemm_w4a8_k3584();
     printf("OVERALL: %s\n", rc == 0 ? "PASS" : "FAIL");
     return rc;
 }

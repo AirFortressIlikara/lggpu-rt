@@ -3,6 +3,7 @@
  * stream sync is supplied by a fake callback. */
 
 #include "lggpu_rt_sync.h"
+#include "lggpu_rt_sync.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -35,6 +36,45 @@ int failing_sync(void) {
     g_sync_calls.fetch_add(1, std::memory_order_relaxed);
     return -EIO;
 }
+
+struct FakeRingLog {
+    int acquires = 0;
+    int releases = 0;
+    unsigned cur_slot = 99u;
+    std::vector<unsigned> submitted;
+    std::vector<unsigned> waited;
+    void reset() {
+        acquires = 0;
+        releases = 0;
+        cur_slot = 99u;
+        submitted.clear();
+        waited.clear();
+    }
+};
+
+FakeRingLog g_fake_ring;
+
+struct FakeRingOps {
+    static bool acquire() {
+        ++g_fake_ring.acquires;
+        return true;
+    }
+    static void release() {
+        ++g_fake_ring.releases;
+    }
+    static void set_slot(unsigned slot) {
+        g_fake_ring.cur_slot = slot;
+    }
+    static bool wait_slot(unsigned slot) {
+        g_fake_ring.waited.push_back(slot);
+        return true;
+    }
+    static bool submit(const int* arg) {
+        if (!arg) return false;
+        g_fake_ring.submitted.push_back(g_fake_ring.cur_slot);
+        return true;
+    }
+};
 
 } // namespace
 
@@ -138,6 +178,30 @@ int main(void) {
 
     lggpu_rt_set_sync_callback(nullptr);
     CHECK(lggpu_rt_stream_sync() == 0, "no callback means no-op sync");
+
+    g_fake_ring.reset();
+    {
+        ::lggpu::rt::sync::AsyncRingGuardT<FakeRingOps> ring;
+        CHECK(!ring.held(), "ring starts unheld");
+        CHECK(ring.acquire(), "ring acquire");
+        CHECK(ring.held(), "ring is held");
+        int arg = 1;
+        CHECK(ring.submit_slot(2u, &arg), "submit slot 2");
+        CHECK(ring.submit_slot(5u, &arg), "submit slot 5");
+        CHECK(ring.submit_slot(1u, &arg), "submit slot 1");
+        CHECK(!ring.submit_slot(5u, &arg), "double arm slot 5 rejected");
+        CHECK(ring.is_armed(2u) && ring.is_armed(5u) && ring.is_armed(1u), "armed tracking");
+        CHECK(ring.wait_slot(5u), "explicit wait slot 5");
+        CHECK(!ring.is_armed(5u), "slot 5 disarmed");
+        CHECK(ring.wait_slot(5u), "re-wait slot 5 is no-op");
+    }
+    CHECK(g_fake_ring.acquires == 1 && g_fake_ring.releases == 1, "balanced acquire/release");
+    CHECK(g_fake_ring.cur_slot == 0u, "slot restored to 0 on exit");
+    CHECK(g_fake_ring.waited.size() == 3u &&
+              g_fake_ring.waited[0] == 5u &&
+              g_fake_ring.waited[1] == 2u &&
+              g_fake_ring.waited[2] == 1u,
+          "FIFO wait order on destruction");
 
     if (g_failures != 0) {
         std::fprintf(stderr, "sync_test: %d failure(s)\n", g_failures);
