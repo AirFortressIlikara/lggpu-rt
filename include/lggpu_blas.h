@@ -173,6 +173,33 @@ bool lggpu_gemm_w8a8(
     uint64_t out_va,
     bool b_cache_ok);
 
+typedef void (*lggpu_dequant_rows_f32_fn)(
+    const void* user_ctx,
+    int64_t row0,
+    int64_t n_rows,
+    int64_t k0,
+    int64_t kc,
+    float* dst_f32);
+
+/* Lazy/streamed W8A8 Prefill GEMM: quantizes and packs B tile-by-tile directly
+ * from dequant_fn on cache miss without retaining a dense [n, k] int8 array
+ * on host.  `w_key` identifies the underlying weight buffer for caching and
+ * invalidation; `w_scale[n]` is populated when `*w_scale_ready` is false. */
+bool lggpu_gemm_w8a8_dequant(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const float* a_f32,
+    const void* w_key,
+    lggpu_dequant_rows_f32_fn dequant_fn,
+    const void* user_ctx,
+    float* w_scale,
+    bool* w_scale_ready,
+    float* out_f32,
+    const float* bias,
+    uint64_t out_va,
+    bool b_cache_ok);
+
 /* W4A8 Prefill GEMM: A_f32[m, k] x (W_q4[n, k/2], w_scales[n, k/group_size]) -> out_f32[m, n] (+ bias[n]). */
 bool lggpu_gemm_w4a8(
     int64_t m,

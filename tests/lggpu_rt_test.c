@@ -454,6 +454,96 @@ static int test_gemm_w4a8_k3584(void) {
     return rc;
 }
 
+typedef struct {
+    const float* w_f32;
+    int64_t k;
+} dequant_test_ctx_t;
+
+static void test_dequant_rows_cb(
+    const void* user_ctx,
+    int64_t row0,
+    int64_t n_rows,
+    int64_t k0,
+    int64_t kc,
+    float* dst_f32) {
+    const dequant_test_ctx_t* ctx = (const dequant_test_ctx_t*)user_ctx;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        memcpy(dst_f32 + (size_t)(r * kc),
+               ctx->w_f32 + (size_t)((row0 + r) * ctx->k + k0),
+               (size_t)kc * sizeof(float));
+    }
+}
+
+static int run_dequant_case(int64_t M, int64_t N, int64_t K, int add_outliers, int with_bias) {
+    int rc = 0;
+    float* A = (float*)malloc((size_t)(M * K) * sizeof(float));
+    float* W_f32 = (float*)malloc((size_t)(N * K) * sizeof(float));
+    float* WS = (float*)malloc((size_t)N * sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+    float* O_ref = (float*)malloc((size_t)(M * N) * sizeof(float));
+    float* O_gpu = (float*)malloc((size_t)(M * N) * sizeof(float));
+
+    uint32_t rng = 0x51525354u;
+    for (int64_t i = 0; i < M * K; ++i) A[i] = rand_f(&rng, 0.2f);
+    if (add_outliers) {
+        A[0 * K + 17] = 80.0f;
+        A[5 * K + 193] = -95.0f;
+    }
+    for (int64_t i = 0; i < N * K; ++i) W_f32[i] = rand_f(&rng, 0.45f);
+    for (int64_t n = 0; n < N; ++n) {
+        bias[n] = with_bias ? (0.05f * (float)((n % 11) - 5)) : 0.0f;
+    }
+    dequant_test_ctx_t ctx = {W_f32, K};
+    bool scale_ready = false;
+
+    /* Pass 1: cold pack (w_scale_ready=false -> true) */
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            for (int64_t i = 0; i < M * K; ++i) A[i] = rand_f(&rng, 0.25f);
+            if (add_outliers) {
+                A[1 * K + 31] = -70.0f;
+            }
+        }
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                double acc = with_bias ? (double)bias[n] : 0.0;
+                for (int64_t k = 0; k < K; ++k) {
+                    acc += (double)A[m * K + k] * (double)W_f32[n * K + k];
+                }
+                O_ref[m * N + n] = (float)acc;
+            }
+        }
+        if (!lggpu_gemm_w8a8_dequant(M, N, K, A, W_f32, test_dequant_rows_cb, &ctx,
+                                     WS, &scale_ready, O_gpu, with_bias ? bias : NULL, 0, true)) {
+            printf("gemm_w8a8_dequant %lldx%lldx%lld pass=%d SKIP\n",
+                   (long long)M, (long long)N, (long long)K, pass);
+            rc = 1;
+            break;
+        }
+        if (!scale_ready) {
+            printf("gemm_w8a8_dequant %lldx%lldx%lld pass=%d scale_ready=0 FAIL\n",
+                   (long long)M, (long long)N, (long long)K, pass);
+            rc = 1;
+            break;
+        }
+        double cos = cosine_f32(O_ref, O_gpu, (size_t)(M * N));
+        printf("gemm_w8a8_dequant %lldx%lldx%lld pass=%d outlier=%d: cos=%.7f\n",
+               (long long)M, (long long)N, (long long)K, pass, add_outliers, cos);
+        if (!(cos > 0.999)) rc = 1;
+    }
+
+    lggpu_blas_invalidate_range(W_f32, (size_t)(N * K) * sizeof(float));
+    free(A); free(W_f32); free(WS); free(bias); free(O_ref); free(O_gpu);
+    return rc;
+}
+
+static int test_gemm_w8a8_dequant(void) {
+    int rc = 0;
+    rc |= run_dequant_case(64, 128, 256, 1, 1);   /* single-chunk + outlier repair */
+    rc |= run_dequant_case(64, 64, 3584, 0, 1);   /* multi-chunk + bias */
+    return rc;
+}
+
 static uint16_t f32_to_f16_rt(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
@@ -1112,6 +1202,7 @@ int main(void) {
     rc |= test_gemm_w8a8_k8960();
     rc |= test_gemm_w8a8_outlier();
     rc |= test_gemm_w4a8_k3584();
+    rc |= test_gemm_w8a8_dequant();
     printf("OVERALL: %s\n", rc == 0 ? "PASS" : "FAIL");
     return rc;
 }
