@@ -151,11 +151,7 @@ inline bool lggpu_blas_patch_ab_code(
     if (lggpu_rt_kernel_version(img) >= 6u) return true;
     uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, slot));
     if (!code) return false;
-    code[2] = static_cast<uint32_t>(a_va);
-    code[4] = static_cast<uint32_t>(a_va >> 32);
-    code[6] = static_cast<uint32_t>(b_va);
-    code[8] = static_cast<uint32_t>(b_va >> 32);
-    return true;
+    return lggpu_rt_image_patch_ab(code, 36u, a_va, b_va);
 }
 
 inline void lggpu_blas_init_launch_params(

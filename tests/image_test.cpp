@@ -317,6 +317,18 @@ int test_embedded_lookup() {
         std::fprintf(stderr, "FAIL: apply_abi4_geometry mismatch\n");
         return 1;
     }
+
+    uint32_t ab_code[12]{};
+    const uint64_t a_va = 0x712345678ull;
+    const uint64_t b_va = 0x7abcdef01ull;
+    if (lggpu_rt_image_patch_ab(nullptr, sizeof(ab_code), a_va, b_va) ||
+        lggpu_rt_image_patch_ab(ab_code, 32u, a_va, b_va) ||
+        !lggpu_rt_image_patch_ab(ab_code, sizeof(ab_code), a_va, b_va) ||
+        ab_code[2] != 0x12345678u || ab_code[4] != 0x7u ||
+        ab_code[6] != 0xabcdef01u || ab_code[8] != 0x7u) {
+        std::fprintf(stderr, "FAIL: patch_ab mismatch\n");
+        return 1;
+    }
     return 0;
 }
 

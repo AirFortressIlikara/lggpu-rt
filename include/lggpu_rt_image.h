@@ -233,6 +233,20 @@ static inline bool lggpu_rt_image_fill_typed_args(
     return true;
 }
 
+/* Patch ABI < 6 first-two-buffer global bases into code dwords 2/4 and 6/8. */
+static inline bool lggpu_rt_image_patch_ab(
+    uint32_t* code_words,
+    size_t code_bytes,
+    uint64_t a_va,
+    uint64_t b_va) {
+    if (!code_words || code_bytes < 9u * 4u) return false;
+    code_words[2] = (uint32_t)(a_va & 0xffffffffu);
+    code_words[4] = (uint32_t)(a_va >> 32);
+    code_words[6] = (uint32_t)(b_va & 0xffffffffu);
+    code_words[8] = (uint32_t)(b_va >> 32);
+    return true;
+}
+
 /* Write ABI < 5 84-byte geometry block (WorkGroupOffsets=0,
  * GlobalWorkSize[0]=items, NumWorkgroups[0]=groups) at align8(args_end) and
  * apply up to 7 patch records into `code_words[0..insn_words-1]`. */
