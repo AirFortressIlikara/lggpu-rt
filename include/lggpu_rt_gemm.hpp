@@ -246,14 +246,12 @@ struct PendingGemm32Tile {
 };
 
 template <size_t Slots, typename Ops, typename RingGuard>
-inline bool run_w8a8_prefill(
+inline bool run_gemm32_prefill(
     int64_t m,
     int64_t n,
     int64_t k,
-    const int8_t* q_a,
-    const float* a_scale,
-    float* w_scale,
-    const float* bias,
+    int64_t k_chunk_min,
+    int64_t n_tile_cap,
     float* out_f32,
     uint64_t out_va,
     unsigned cfg_slots,
@@ -266,9 +264,11 @@ inline bool run_w8a8_prefill(
     const int64_t row_blocks = m_pad / 64;
     if (row_blocks <= 0 || row_blocks > 1024) return false;
     const int64_t max_n_blocks = std::max<int64_t>(1, 1024 / row_blocks);
-    const int64_t n_tile_max = max_n_blocks * 64;
+    int64_t n_tile_max = max_n_blocks * 64;
+    if (n_tile_cap > 0) n_tile_max = std::min(n_tile_max, n_tile_cap);
 
-    const int64_t k_chunk_max = pick_gemm32_chunk_max(m_pad, k, no_kdepth);
+    int64_t k_chunk_max = pick_gemm32_chunk_max(m_pad, k, no_kdepth);
+    if (k_chunk_min > k_chunk_max) k_chunk_max = k_chunk_min;
     const int64_t n_kchunks = (k + k_chunk_max - 1) / k_chunk_max;
     const bool try_f32_epi = (n_kchunks == 1) && f32_epi_ok;
     const bool direct_eligible = try_f32_epi && (out_va != 0) && ((m % 64) == 0) && ((n % 64) == 0);
@@ -291,7 +291,6 @@ inline bool run_w8a8_prefill(
         last_k0[s] = -1;
         last_kb[s] = -1;
     }
-    thread_local std::vector<int32_t> acc_i32;
 
     auto flush_tile = [&](const PendingGemm32Tile& pt) {
         if (pt.direct) return;
@@ -302,22 +301,7 @@ inline bool run_w8a8_prefill(
                 out_f32, m, n, pt.n0, pt.nc_real);
             return;
         }
-        const int32_t* c_dev = static_cast<const int32_t*>(c_cpu);
-        if (n_kchunks == 1) {
-            ops.dequant_c_i32_acc(
-                c_dev, pt.nc_pad, a_scale, w_scale + pt.n0,
-                out_f32, m, n, pt.n0, pt.nc_real, 0);
-            ops.apply_bias(pt.n0, pt.nc_real);
-        } else {
-            if (pt.kidx == 0) acc_i32.assign(static_cast<size_t>(m) * pt.nc_real, 0);
-            ops.add_i32_strided(acc_i32.data(), c_dev, m, pt.nc_real, pt.nc_pad);
-            if (pt.kidx == n_kchunks - 1) {
-                ops.dequant_c_i32(
-                    acc_i32.data(), a_scale, w_scale + pt.n0,
-                    out_f32, m, n, pt.n0, pt.nc_real);
-                ops.apply_bias(pt.n0, pt.nc_real);
-            }
-        }
+        ops.flush_i32_tile(pt, static_cast<const int32_t*>(c_cpu), n_kchunks);
     };
 
     auto drain_oldest = [&]() -> bool {
@@ -367,18 +351,17 @@ inline bool run_w8a8_prefill(
                 return false;
             }
 
+            if (last_k0[cur] != k0 || last_kb[cur] != kb_stride) {
+                ops.pack_a(m, m_pad, k, k0, kc, kb_stride, cur);
+                last_k0[cur] = k0;
+                last_kb[cur] = kb_stride;
+            }
+
             uint64_t epi_a_va = 0, epi_w_va = 0, epi_b_va = 0;
             if (use_f32_epi &&
                 !ops.stage_epi(
-                    cur, m, m_pad, nc_real, nc_pad, a_scale, w_scale + n0,
-                    bias ? (bias + n0) : nullptr, &epi_a_va, &epi_w_va, &epi_b_va)) {
+                    cur, m, m_pad, n0, nc_real, nc_pad, &epi_a_va, &epi_w_va, &epi_b_va)) {
                 return false;
-            }
-
-            if (last_k0[cur] != k0 || last_kb[cur] != kb_stride) {
-                ops.pack_a(q_a, m, m_pad, k, k0, kc, kb_stride, cur);
-                last_k0[cur] = k0;
-                last_kb[cur] = kb_stride;
             }
 
             std::memset(ops.slot_ticket_cpu(cur), 0, t_bytes);
@@ -414,6 +397,89 @@ inline bool run_w8a8_prefill(
         if (!drain_oldest()) return false;
     }
     return true;
+}
+
+template <size_t Slots, typename Ops, typename RingGuard>
+inline bool run_w8a8_prefill(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const int8_t* q_a,
+    const float* a_scale,
+    float* w_scale,
+    const float* bias,
+    float* out_f32,
+    uint64_t out_va,
+    unsigned cfg_slots,
+    bool no_kdepth,
+    bool f32_epi_ok,
+    bool compute_scale_inline,
+    Ops& inner_ops,
+    RingGuard& ring) {
+    struct W8Adapter {
+        using KernelHandle = typename Ops::KernelHandle;
+        Ops& inner;
+        const int8_t* q_a;
+        const float* a_scale;
+        float* w_scale;
+        const float* bias;
+        float* out_f32;
+        int64_t m;
+        int64_t n;
+        std::vector<int32_t> acc_i32;
+
+        bool ensure_ticket_bo(unsigned s, size_t b) { return inner.ensure_ticket_bo(s, b); }
+        bool ensure_a_bo(unsigned s, size_t b) { return inner.ensure_a_bo(s, b); }
+        bool ensure_c_bo(unsigned s, size_t b) { return inner.ensure_c_bo(s, b); }
+        void* slot_ticket_cpu(unsigned s) const { return inner.slot_ticket_cpu(s); }
+        uint64_t slot_ticket_va(unsigned s) const { return inner.slot_ticket_va(s); }
+        uint64_t slot_a_va(unsigned s) const { return inner.slot_a_va(s); }
+        void* slot_c_cpu(unsigned s) const { return inner.slot_c_cpu(s); }
+        uint64_t slot_c_va(unsigned s) const { return inner.slot_c_va(s); }
+        bool resolve_kernel(bool t, int64_t kc, int* kb, bool* f32, KernelHandle* kh) const {
+            return inner.resolve_kernel(t, kc, kb, f32, kh);
+        }
+        bool compute_geom(int64_t mp, int64_t ke, int64_t np, uint32_t* gm, uint32_t* gs,
+                          uint32_t* rr, uint32_t* it, uint32_t* gr, uint32_t* gd) const {
+            return inner.compute_geom(mp, ke, np, gm, gs, rr, it, gr, gd);
+        }
+        bool get_b_bo(unsigned c, int64_t n0, int64_t ncr, int64_t ncp, int64_t kt,
+                      int64_t k0, int64_t kc, int kb, size_t bb, bool csi, uint64_t* va) {
+            return inner.get_b_bo(c, n0, ncr, ncp, kt, k0, kc, kb, bb, csi, va);
+        }
+        void pack_a(int64_t m_r, int64_t m_p, int64_t k_t, int64_t k0, int64_t kc, int kb, unsigned c) {
+            inner.pack_a(q_a, m_r, m_p, k_t, k0, kc, kb, c);
+        }
+        bool stage_epi(unsigned c, int64_t m_r, int64_t m_p, int64_t n0, int64_t ncr,
+                       int64_t ncp, uint64_t* ava, uint64_t* wva, uint64_t* bva) {
+            return inner.stage_epi(
+                c, m_r, m_p, ncr, ncp, a_scale, w_scale + n0,
+                bias ? (bias + n0) : nullptr, ava, wva, bva);
+        }
+        bool launch_tile(unsigned c, bool ur, KernelHandle kh, const uint64_t* p, uint32_t np,
+                         uint32_t it, uint32_t gr, uint32_t gd, uint64_t bva,
+                         int64_t mr, int64_t ncp, int64_t k0, int64_t kc, int kb) {
+            return inner.launch_tile(c, ur, kh, p, np, it, gr, gd, bva, mr, ncp, k0, kc, kb);
+        }
+        void flush_i32_tile(const PendingGemm32Tile& pt, const int32_t* c_dev, int64_t n_kchunks) {
+            if (n_kchunks == 1) {
+                inner.dequant_c_i32_acc(
+                    c_dev, pt.nc_pad, a_scale, w_scale + pt.n0, out_f32, m, n, pt.n0, pt.nc_real, 0);
+                inner.apply_bias(pt.n0, pt.nc_real);
+            } else {
+                if (pt.kidx == 0) acc_i32.assign(static_cast<size_t>(m) * pt.nc_real, 0);
+                inner.add_i32_strided(acc_i32.data(), c_dev, m, pt.nc_real, pt.nc_pad);
+                if (pt.kidx == n_kchunks - 1) {
+                    inner.dequant_c_i32(
+                        acc_i32.data(), a_scale, w_scale + pt.n0, out_f32, m, n, pt.n0, pt.nc_real);
+                    inner.apply_bias(pt.n0, pt.nc_real);
+                }
+            }
+        }
+    } w8{inner_ops, q_a, a_scale, w_scale, bias, out_f32, m, n, {}};
+    return run_gemm32_prefill<Slots>(
+        m, n, k, 0, 0, out_f32, out_va, cfg_slots, no_kdepth, f32_epi_ok,
+        compute_scale_inline, w8, ring);
 }
 
 } // namespace gemm

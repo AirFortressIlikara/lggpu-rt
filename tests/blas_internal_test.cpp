@@ -309,6 +309,58 @@ int main(void) {
               "run_w8a8_prefill 3-K-chunk 2-slot launch/bias counts");
         CHECK(std::fabs(out[0] - 3.75f) < 1e-5f && std::fabs(out[64 * 64 - 1] - 3.75f) < 1e-5f,
               "run_w8a8_prefill 3-K-chunk FIFO accumulation");
+
+        struct FakeGenericOps {
+            using KernelHandle = int;
+            std::vector<uint8_t> t[4];
+            std::vector<int32_t> c[4];
+            int flush_calls = 0;
+            int last_k0 = -1;
+            lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>* ring_ref = nullptr;
+            bool ensure_ticket_bo(unsigned s, size_t bytes) { t[s].assign(bytes, 0xa5u); return true; }
+            bool ensure_a_bo(unsigned, size_t) { return true; }
+            bool ensure_c_bo(unsigned s, size_t bytes) { c[s].assign((bytes + 3) / 4, 2); return true; }
+            void* slot_ticket_cpu(unsigned s) { return t[s].data(); }
+            uint64_t slot_ticket_va(unsigned s) const { return 0x40000ull + s * 0x10000ull; }
+            uint64_t slot_a_va(unsigned s) const { return 0x100000ull + s * 0x10000ull; }
+            void* slot_c_cpu(unsigned s) { return c[s].data(); }
+            uint64_t slot_c_va(unsigned s) const { return 0x200000ull + s * 0x10000ull; }
+            bool resolve_kernel(bool, int64_t, int* io_kb, bool* use_f32, KernelHandle* kh) const {
+                *use_f32 = false; *io_kb = 128; *kh = 1; return true;
+            }
+            bool compute_geom(int64_t, int64_t, int64_t nc_pad,
+                              uint32_t* gm, uint32_t* gs, uint32_t* rr,
+                              uint32_t* it, uint32_t* gr, uint32_t* gd) const {
+                *gm = 1; *gs = 0; *rr = 1; *it = static_cast<uint32_t>(nc_pad); *gr = 1; *gd = 32;
+                return true;
+            }
+            bool get_b_bo(unsigned, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int,
+                          size_t, bool, uint64_t* out_va) const {
+                *out_va = 0x300000ull; return true;
+            }
+            void pack_a(int64_t, int64_t, int64_t, int64_t k0, int64_t, int, unsigned) {
+                last_k0 = static_cast<int>(k0);
+            }
+            bool stage_epi(unsigned, int64_t, int64_t, int64_t, int64_t, int64_t,
+                           uint64_t*, uint64_t*, uint64_t*) const {
+                return true;
+            }
+            bool launch_tile(unsigned cur, bool use_ring, KernelHandle, const uint64_t*,
+                             uint32_t, uint32_t, uint32_t, uint32_t, uint64_t,
+                             int64_t, int64_t, int64_t, int64_t, int) {
+                if (use_ring) ring_ref->track_armed(cur);
+                return true;
+            }
+            void flush_i32_tile(const lggpu::rt::gemm::PendingGemm32Tile& pt, const int32_t*, int64_t nk) {
+                ++flush_calls;
+                CHECK(nk == 2 && pt.kidx == (flush_calls - 1), "generic prefill FIFO chunk order");
+            }
+        } gops;
+        gops.ring_ref = &ring;
+        const bool ok_gen = lggpu::rt::gemm::run_gemm32_prefill<4>(
+            64, 64, 4096, 2048, 0, out.data(), 0, 2u, true, false, false, gops, ring);
+        CHECK(ok_gen && gops.flush_calls == 2 && gops.last_k0 == 2048,
+              "run_gemm32_prefill k_chunk_min=2048 2-chunk dispatch");
     }
 
     if (g_failures != 0) {
