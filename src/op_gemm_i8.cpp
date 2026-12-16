@@ -2,6 +2,7 @@
 #include "blas_internal.h"
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.hpp"
+#include "lggpu_rt_gemm.hpp"
 #include "lggpu_rt_host.h"
 #include "rt_internal.h"
 
@@ -145,33 +146,6 @@ void apply_sparse_col_repairs(
 bool f32_epi_enabled() {
     static const bool cached = lggpu_rt_env_on_unless_zero("LGGPU_F32_EPI", true);
     return cached;
-}
-
-int pick_gemm32_kb(int64_t kc) {
-    const int64_t need_kb = (kc + 15) / 16;
-    static constexpr int kTiers[] = {
-        16, 20, 32, 40, 48, 64, 72, 80, 96, 112, 128, 144, 180, 288};
-    for (int t : kTiers) {
-        if (t >= need_kb) return t;
-    }
-    return 288;
-}
-
-int64_t pick_gemm32_chunk_max(int64_t m_pad, int64_t k) {
-    const size_t max_a_bytes = 48ull << 20;
-    auto a_ok = [&](int kb) -> bool {
-        return static_cast<size_t>(m_pad / 32) * static_cast<size_t>(kb) * 512ull <= max_a_bytes;
-    };
-    if (k > 2048 && k <= 2304 && a_ok(144)) return 2304;
-    if (k > 2304 && k <= 2880 && a_ok(180)) return 2880;
-    if (k > 2880 && k <= 4608 && a_ok(288)) return 4608;
-    if ((k % 2880) == 0 && a_ok(180)) return 2880;
-    if (k > 4608 && (k % 4608) != 0 && k >= 5120 && a_ok(288) &&
-        (k % 1792) != 0 && (k % 2048) != 0) {
-        return 4608;
-    }
-    if ((k % 1792) != 0 && k >= 2048) return 2048;
-    return 1792;
 }
 
 const lggpu_kernel_image* load_gemm32_i32_img(int* io_kb) {
@@ -423,64 +397,6 @@ const BTileQ4Entry* get_cached_b_q4(
     return &g_g32.b_q4_cache.back();
 }
 
-bool stage_epi(
-    int cur,
-    int64_t m_real,
-    int64_t m_pad,
-    int64_t nc_real,
-    int64_t nc_pad,
-    const float* a_scale,
-    const float* w_scale,
-    const float* bias,
-    uint64_t* out_a_va,
-    uint64_t* out_w_va,
-    uint64_t* out_b_va) {
-    const size_t a_sc_bytes = static_cast<size_t>(m_pad) * sizeof(float);
-    const size_t wb_sc_bytes = static_cast<size_t>(nc_pad) * sizeof(float);
-    const size_t total = a_sc_bytes + 2 * wb_sc_bytes;
-    if (!ensure_bo(&g_g32.epi[cur], &g_g32.epi_bytes[cur], total)) return false;
-    float* dst = static_cast<float*>(g_g32.epi[cur]->cpu);
-    std::memcpy(dst, a_scale, static_cast<size_t>(m_real) * sizeof(float));
-    if (m_pad > m_real) {
-        std::memset(dst + m_real, 0, static_cast<size_t>(m_pad - m_real) * sizeof(float));
-    }
-    float* wd = dst + m_pad;
-    std::memcpy(wd, w_scale, static_cast<size_t>(nc_real) * sizeof(float));
-    if (nc_pad > nc_real) {
-        std::memset(wd + nc_real, 0, static_cast<size_t>(nc_pad - nc_real) * sizeof(float));
-    }
-    float* bd = wd + nc_pad;
-    if (bias) {
-        std::memcpy(bd, bias, static_cast<size_t>(nc_real) * sizeof(float));
-        if (nc_pad > nc_real) {
-            std::memset(bd + nc_real, 0, static_cast<size_t>(nc_pad - nc_real) * sizeof(float));
-        }
-    } else {
-        std::memset(bd, 0, wb_sc_bytes);
-    }
-    *out_a_va = g_g32.epi[cur]->va;
-    *out_w_va = g_g32.epi[cur]->va + a_sc_bytes;
-    *out_b_va = g_g32.epi[cur]->va + a_sc_bytes + wb_sc_bytes;
-    return true;
-}
-
-void copy_f32_strided(
-    const float* src,
-    int64_t src_stride,
-    float* dst,
-    int64_t m,
-    int64_t dst_stride,
-    int64_t n0,
-    int64_t nc_real) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (m * nc_real >= 8192)
-#endif
-    for (int64_t r = 0; r < m; ++r) {
-        std::memcpy(dst + r * dst_stride + n0, src + r * src_stride,
-                    static_cast<size_t>(nc_real) * sizeof(float));
-    }
-}
-
 void pack_b_kn_raw(
     const int8_t* b,
     int64_t n,
@@ -515,16 +431,6 @@ void pack_b_kn_raw(
     }
 }
 
-struct PendingGemmTile {
-    unsigned slot = 0u;
-    int64_t kidx = 0;
-    int64_t n0 = 0;
-    int64_t nc_real = 0;
-    int64_t nc_pad = 0;
-    bool use_f32 = false;
-    bool direct = false;
-};
-
 bool launch_gemm32_tile(
     const lggpu_kernel_image* img,
     unsigned slot,
@@ -556,48 +462,8 @@ bool launch_gemm32_tile(
     return ring ? ring->submit_slot(slot, &lp) : (lggpu_rt_launch_run(&lp) == 0);
 }
 
-void flush_w8a8_tile(
-    const PendingGemmTile& pt,
-    int64_t m,
-    int64_t n,
-    int64_t n_kchunks,
-    const float* a_scale,
-    const float* w_scale,
-    const float* bias,
-    float* out_f32,
-    std::vector<int32_t>& acc_i32) {
-    if (pt.direct) return;
-    if (pt.use_f32) {
-        copy_f32_strided(
-            static_cast<const float*>(g_g32.c[pt.slot]->cpu), pt.nc_pad,
-            out_f32, m, n, pt.n0, pt.nc_real);
-        return;
-    }
-    const int32_t* c_dev = static_cast<const int32_t*>(g_g32.c[pt.slot]->cpu);
-    if (n_kchunks == 1) {
-        lggpu_dequant_c_i32_f32_strided(
-            c_dev, pt.nc_pad, a_scale, w_scale + pt.n0,
-            out_f32, m, n, pt.n0, pt.nc_real);
-        if (bias) {
-            lggpu_add_bias_rows_strided_f32(
-                out_f32 + pt.n0, n, bias + pt.n0, m, pt.nc_real);
-        }
-    } else {
-        if (pt.kidx == 0) acc_i32.assign(static_cast<size_t>(m) * pt.nc_real, 0);
-        lggpu_add_i32_strided(acc_i32.data(), c_dev, m, pt.nc_real, pt.nc_pad);
-        if (pt.kidx == n_kchunks - 1) {
-            lggpu_dequant_c_i32_f32(
-                acc_i32.data(), a_scale, w_scale + pt.n0, out_f32, m, n, pt.n0, pt.nc_real);
-            if (bias) {
-                lggpu_add_bias_rows_strided_f32(
-                    out_f32 + pt.n0, n, bias + pt.n0, m, pt.nc_real);
-            }
-        }
-    }
-}
-
 void flush_w4a8_tile(
-    const PendingGemmTile& pt,
+    const lggpu::rt::gemm::PendingGemm32Tile& pt,
     int64_t m,
     int64_t n,
     const std::vector<float>* a_scale_buf,
@@ -606,7 +472,7 @@ void flush_w4a8_tile(
     float* out_f32) {
     if (pt.direct) return;
     if (pt.use_f32) {
-        copy_f32_strided(
+        lggpu::rt::gemm::copy_f32_strided(
             static_cast<const float*>(g_g32.c[pt.slot]->cpu), pt.nc_pad,
             out_f32, m, n, pt.n0, pt.nc_real);
         return;
@@ -703,8 +569,6 @@ bool gemm_w8a8_impl(
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t row_blocks = m_pad / 64;
     if (row_blocks > 1024) return false;
-    const int64_t max_n_blocks = std::max<int64_t>(1, 1024 / row_blocks);
-    const int64_t n_tile_max = max_n_blocks * 64;
 
     lggpu_rt_sync();
 
@@ -715,7 +579,6 @@ bool gemm_w8a8_impl(
     thread_local std::vector<float> a_scale;
     thread_local std::vector<float> row_amax;
     thread_local std::vector<float> row_sabs;
-    thread_local std::vector<int32_t> acc_i32;
     q_a.resize(static_cast<size_t>(m) * k);
     a_scale.resize(static_cast<size_t>(m));
     row_amax.resize(static_cast<size_t>(m));
@@ -779,15 +642,8 @@ bool gemm_w8a8_impl(
         }
     }
 
-    const int64_t k_chunk_max = pick_gemm32_chunk_max(m_pad, k);
+    const int64_t k_chunk_max = lggpu::rt::gemm::pick_gemm32_chunk_max(m_pad, k);
     const int64_t n_kchunks = (k + k_chunk_max - 1) / k_chunk_max;
-    const bool try_f32_epi = (n_kchunks == 1) && f32_epi_enabled();
-    const bool direct_eligible = try_f32_epi && (out_va != 0) && ((m % 64) == 0) && ((n % 64) == 0);
-    const size_t t_bytes = 64u << 10;
-    const int64_t n_ntiles = (n + n_tile_max - 1) / n_tile_max;
-    const unsigned slots_used = std::min<unsigned>(
-        lggpu_blas_gemm_slots(4),
-        static_cast<unsigned>(std::max<int64_t>(1, n_ntiles * n_kchunks)));
 
     std::vector<int8_t> scoped_w_i8;
     const int8_t* pack_src_i8 = w_nk;
@@ -818,76 +674,101 @@ bool gemm_w8a8_impl(
         pack_src_i8 = scoped_w_i8.data();
     }
 
-    for (unsigned s = 0u; s < slots_used; ++s) {
-        if (!ensure_bo(&g_g32.tickets[s], &g_g32.t_bytes[s], t_bytes)) {
-            return false;
-        }
-    }
-
-    PendingGemmTile pending[LGGPU_RT_RING_SLOTS]{};
-    unsigned q_head = 0u, q_count = 0u;
-    int64_t last_k0[LGGPU_RT_RING_SLOTS];
-    int last_kb[LGGPU_RT_RING_SLOTS];
-    for (unsigned s = 0u; s < LGGPU_RT_RING_SLOTS; ++s) {
-        last_k0[s] = -1;
-        last_kb[s] = -1;
-    }
-
-    auto drain_oldest = [&]() -> bool {
-        if (q_count == 0u) return true;
-        const PendingGemmTile pt = pending[q_head];
-        q_head = (q_head + 1u) % LGGPU_RT_RING_SLOTS;
-        --q_count;
-        if (!ring.wait_slot(pt.slot)) return false;
-        flush_w8a8_tile(pt, m, n, n_kchunks, a_scale.data(), w_scale, bias, out_f32, acc_i32);
-        return true;
-    };
-
     std::vector<PackedBTile> packed_tiles;
     const bool need_packed_ref = !repairs.empty() && (pack_src_i8 == nullptr);
-    int chunk_idx = 0;
-    for (int64_t n0 = 0; n0 < n; n0 += n_tile_max) {
-        const int64_t nc_real = std::min(n_tile_max, n - n0);
-        const int64_t nc_pad = ((nc_real + 63) / 64) * 64;
-        const size_t c_bytes = static_cast<size_t>(m_pad) * nc_pad * 4;
-        for (int64_t kidx = 0; kidx < n_kchunks; ++kidx) {
-            if (q_count >= slots_used && !drain_oldest()) return false;
-            const unsigned cur = static_cast<unsigned>(chunk_idx) % slots_used;
-            const int64_t k0 = kidx * k_chunk_max;
-            const int64_t kc = std::min(k_chunk_max, k - k0);
-            int kb_stride = pick_gemm32_kb(kc);
-            const lggpu_kernel_image* img = try_f32_epi ? load_gemm32_f32_img(kb_stride) : nullptr;
-            const bool use_f32_epi = (img != nullptr && kb_stride * 16 >= kc);
-            if (!use_f32_epi) img = load_gemm32_i32_img(&kb_stride);
-            if (!img || kb_stride * 16 < kc) return false;
+    struct RtW8A8Ops {
+        using KernelHandle = const lggpu_kernel_image*;
+        const void* b_key;
+        const int8_t* pack_src_i8;
+        lggpu_dequant_rows_f32_fn dequant_fn;
+        const void* user_ctx;
+        float* w_scale;
+        int64_t m;
+        int64_t n;
+        const float* bias;
+        float* out_f32;
+        bool b_cache_ok;
+        bool need_packed_ref;
+        std::vector<PackedBTile>& packed_tiles;
+        lggpu_rt_detail::AsyncRingGuard& ring;
 
-            const bool direct_out = use_f32_epi && direct_eligible;
-            lggpu_gemm32_geom geom{};
-            if (!lggpu_gemm32_compute_geom(m_pad, static_cast<int64_t>(kb_stride) * 16, nc_pad, &geom) ||
-                geom.blocks > 1024) {
+        bool ensure_ticket_bo(unsigned slot, size_t bytes) {
+            return ensure_bo(&g_g32.tickets[slot], &g_g32.t_bytes[slot], bytes);
+        }
+        bool ensure_a_bo(unsigned slot, size_t bytes) {
+            return ensure_bo(&g_g32.a[slot], &g_g32.a_bytes[slot], bytes);
+        }
+        bool ensure_c_bo(unsigned slot, size_t bytes) {
+            return ensure_bo(&g_g32.c[slot], &g_g32.c_bytes[slot], bytes);
+        }
+        void* slot_ticket_cpu(unsigned slot) const { return g_g32.tickets[slot]->cpu; }
+        uint64_t slot_ticket_va(unsigned slot) const { return g_g32.tickets[slot]->va; }
+        uint64_t slot_a_va(unsigned slot) const { return g_g32.a[slot]->va; }
+        void* slot_c_cpu(unsigned slot) const { return g_g32.c[slot]->cpu; }
+        uint64_t slot_c_va(unsigned slot) const { return g_g32.c[slot]->va; }
+
+        bool resolve_kernel(
+            bool try_f32_epi,
+            int64_t kc,
+            int* io_kb,
+            bool* out_use_f32,
+            KernelHandle* out_kh) const {
+            const lggpu_kernel_image* img = try_f32_epi ? load_gemm32_f32_img(*io_kb) : nullptr;
+            const bool f32_ok = (img != nullptr && *io_kb * 16 >= kc);
+            if (!f32_ok) img = load_gemm32_i32_img(io_kb);
+            if (!img || *io_kb * 16 < kc) return false;
+            *out_use_f32 = f32_ok;
+            *out_kh = img;
+            return true;
+        }
+        bool compute_geom(
+            int64_t m_pad,
+            int64_t k_eff,
+            int64_t nc_pad,
+            uint32_t* gmagic,
+            uint32_t* gshift,
+            uint32_t* rows_real,
+            uint32_t* items,
+            uint32_t* groups,
+            uint32_t* grid) const {
+            lggpu_gemm32_geom g{};
+            if (!lggpu_gemm32_compute_geom(m_pad, k_eff, nc_pad, &g) || g.blocks > 1024) {
                 return false;
             }
-            const size_t a_bytes = static_cast<size_t>(m_pad / 32) * kb_stride * 128 * 4;
-            const size_t b_bytes = static_cast<size_t>(nc_pad / 32) * kb_stride * 128 * 4;
-            if (!ensure_bo(&g_g32.a[cur], &g_g32.a_bytes[cur], a_bytes) ||
-                (!direct_out && !ensure_bo(&g_g32.c[cur], &g_g32.c_bytes[cur], c_bytes))) {
-                return false;
-            }
-
+            *gmagic = g.gmagic;
+            *gshift = g.gshift;
+            *rows_real = g.rows_real;
+            *items = g.items;
+            *groups = g.groups;
+            *grid = g.grid;
+            return true;
+        }
+        bool get_b_bo(
+            unsigned cur,
+            int64_t n0,
+            int64_t nc_real,
+            int64_t nc_pad,
+            int64_t k_total,
+            int64_t k0,
+            int64_t kc,
+            int kb_stride,
+            size_t b_bytes,
+            bool compute_scale_inline_arg,
+            uint64_t* out_va) {
             lggpu_bo* b_bo = nullptr;
             if (b_cache_ok) {
                 b_bo = get_cached_b_i8(
                     b_key, pack_src_i8, dequant_fn, user_ctx, w_scale,
-                    compute_scale_inline, n0, nc_real, nc_pad, k, k0, kc, kb_stride);
+                    compute_scale_inline_arg, n0, nc_real, nc_pad, k_total, k0, kc, kb_stride);
             } else {
                 if (!ensure_bo(&g_g32.b[cur], &g_g32.b_bytes[cur], b_bytes)) return false;
                 if (pack_src_i8) {
-                    lggpu_pack_b_nk_i8(pack_src_i8, n0, nc_real, nc_pad, k, k0, kc, kb_stride,
+                    lggpu_pack_b_nk_i8(pack_src_i8, n0, nc_real, nc_pad, k_total, k0, kc, kb_stride,
                                        static_cast<int32_t*>(g_g32.b[cur]->cpu));
                 } else {
                     pack_b_nk_i8_dequant(
                         dequant_fn, user_ctx, n0, nc_real, nc_pad, k0, kc, kb_stride,
-                        w_scale, compute_scale_inline, static_cast<int32_t*>(g_g32.b[cur]->cpu));
+                        w_scale, compute_scale_inline_arg, static_cast<int32_t*>(g_g32.b[cur]->cpu));
                 }
                 b_bo = g_g32.b[cur];
             }
@@ -895,52 +776,109 @@ bool gemm_w8a8_impl(
             if (need_packed_ref) {
                 packed_tiles.push_back(PackedBTile{n0, nc_real, k0, kc, kb_stride, b_bo});
             }
-
-            uint64_t epi_a_va = 0, epi_w_va = 0, epi_b_va = 0;
-            if (use_f32_epi &&
-                !stage_epi(static_cast<int>(cur), m, m_pad, nc_real, nc_pad, a_scale.data(),
-                           w_scale + n0, bias ? (bias + n0) : nullptr,
-                           &epi_a_va, &epi_w_va, &epi_b_va)) {
-                return false;
-            }
-
-            if (last_k0[cur] != k0 || last_kb[cur] != kb_stride) {
-                lggpu_pack_a_i8(q_a.data(), m, m_pad, k, k0, kc, kb_stride,
-                                static_cast<int32_t*>(g_g32.a[cur]->cpu));
-                last_k0[cur] = k0;
-                last_kb[cur] = kb_stride;
-            }
-
-            std::memset(g_g32.tickets[cur]->cpu, 0, t_bytes);
-            const uint64_t ptrs[11] = {
-                g_g32.a[cur]->va,
-                b_bo->va,
-                direct_out ? (out_va + static_cast<uint64_t>(n0) * 4ull) : g_g32.c[cur]->va,
-                static_cast<uint64_t>(direct_out ? n : nc_pad),
-                g_g32.tickets[cur]->va,
-                static_cast<uint64_t>(geom.gmagic),
-                static_cast<uint64_t>(geom.gshift),
-                static_cast<uint64_t>(geom.rows_real),
-                epi_a_va,
-                epi_w_va,
-                epi_b_va};
-            if (!launch_gemm32_tile(
-                    img, cur, (slots_used > 1u) ? &ring : nullptr, ptrs, 11u, geom)) {
-                return false;
-            }
-
-            const PendingGemmTile pt{cur, kidx, n0, nc_real, nc_pad, use_f32_epi, direct_out};
-            if (slots_used == 1u) {
-                flush_w8a8_tile(pt, m, n, n_kchunks, a_scale.data(), w_scale, bias, out_f32, acc_i32);
-            } else {
-                pending[(q_head + q_count) % LGGPU_RT_RING_SLOTS] = pt;
-                ++q_count;
-            }
-            ++chunk_idx;
+            *out_va = b_bo->va;
+            return true;
         }
-    }
-    while (q_count > 0u) {
-        if (!drain_oldest()) return false;
+        bool stage_epi(
+            unsigned cur,
+            int64_t m_real,
+            int64_t m_pad,
+            int64_t nc_real,
+            int64_t nc_pad,
+            const float* a_sc,
+            const float* w_sc,
+            const float* bias_slice,
+            uint64_t* a_va,
+            uint64_t* w_va,
+            uint64_t* b_va) {
+            const size_t total = static_cast<size_t>(m_pad) * sizeof(float) +
+                                 2u * static_cast<size_t>(nc_pad) * sizeof(float);
+            if (!ensure_bo(&g_g32.epi[cur], &g_g32.epi_bytes[cur], total)) return false;
+            lggpu::rt::gemm::stage_gemm32_epi(
+                static_cast<float*>(g_g32.epi[cur]->cpu), g_g32.epi[cur]->va,
+                m_real, m_pad, nc_real, nc_pad, a_sc, w_sc, bias_slice, a_va, w_va, b_va);
+            return true;
+        }
+        void pack_a(
+            const int8_t* qa,
+            int64_t m_real,
+            int64_t m_pad,
+            int64_t k_total,
+            int64_t k0,
+            int64_t kc,
+            int kb_stride,
+            unsigned cur) const {
+            lggpu_pack_a_i8(qa, m_real, m_pad, k_total, k0, kc, kb_stride,
+                            static_cast<int32_t*>(g_g32.a[cur]->cpu));
+        }
+        bool launch_tile(
+            unsigned cur,
+            bool use_ring,
+            KernelHandle kh,
+            const uint64_t* ptrs,
+            uint32_t n_ptrs,
+            uint32_t items,
+            uint32_t groups,
+            uint32_t grid,
+            uint64_t,
+            int64_t,
+            int64_t,
+            int64_t,
+            int64_t,
+            int) {
+            lggpu_gemm32_geom geom{};
+            geom.items = items;
+            geom.groups = groups;
+            geom.grid = grid;
+            return launch_gemm32_tile(kh, cur, use_ring ? &ring : nullptr, ptrs, n_ptrs, geom);
+        }
+        void dequant_c_i32_acc(
+            const int32_t* c_dev,
+            int64_t nc_pad,
+            const float* a_sc,
+            const float* w_sc_off,
+            float* out_ptr,
+            int64_t m_real,
+            int64_t n_total,
+            int64_t n0,
+            int64_t nc_real,
+            int) const {
+            lggpu_dequant_c_i32_f32_strided(
+                c_dev, nc_pad, a_sc, w_sc_off, out_ptr, m_real, n_total, n0, nc_real);
+        }
+        void add_i32_strided(
+            int32_t* acc_ptr,
+            const int32_t* c_dev,
+            int64_t m_real,
+            int64_t nc_real,
+            int64_t nc_pad) const {
+            lggpu_add_i32_strided(acc_ptr, c_dev, m_real, nc_real, nc_pad);
+        }
+        void dequant_c_i32(
+            const int32_t* acc_ptr,
+            const float* a_sc,
+            const float* w_sc_off,
+            float* out_ptr,
+            int64_t m_real,
+            int64_t n_total,
+            int64_t n0,
+            int64_t nc_real) const {
+            lggpu_dequant_c_i32_f32(
+                acc_ptr, a_sc, w_sc_off, out_ptr, m_real, n_total, n0, nc_real);
+        }
+        void apply_bias(int64_t n0, int64_t nc_real) const {
+            if (bias) {
+                lggpu_add_bias_rows_strided_f32(
+                    out_f32 + n0, n, bias + n0, m, nc_real);
+            }
+        }
+    } ops{b_key, pack_src_i8, dequant_fn, user_ctx, w_scale, m, n, bias, out_f32,
+          b_cache_ok, need_packed_ref, packed_tiles, ring};
+
+    if (!lggpu::rt::gemm::run_w8a8_prefill<LGGPU_RT_RING_SLOTS>(
+            m, n, k, q_a.data(), a_scale.data(), w_scale, bias, out_f32, out_va,
+            lggpu_blas_gemm_slots(4), false, f32_epi_enabled(), compute_scale_inline, ops, ring)) {
+        return false;
     }
     if (w_scale_ready && compute_scale_inline) {
         *w_scale_ready = true;
@@ -1091,7 +1029,7 @@ bool lggpu_gemm_w4a8(
     std::vector<float> a_scale_buf[LGGPU_RT_RING_SLOTS];
     std::vector<float> w_scale_buf[LGGPU_RT_RING_SLOTS];
 
-    const int64_t k_chunk_max = std::max<int64_t>(group_size, pick_gemm32_chunk_max(m_pad, k));
+    const int64_t k_chunk_max = std::max<int64_t>(group_size, lggpu::rt::gemm::pick_gemm32_chunk_max(m_pad, k));
     const int64_t n_kchunks = (k + k_chunk_max - 1) / k_chunk_max;
     const bool try_f32_epi = (n_kchunks == 1) && f32_epi_enabled();
     const bool direct_eligible = try_f32_epi && (out_va != 0) && ((m % 64) == 0) && ((n % 64) == 0);
@@ -1108,7 +1046,7 @@ bool lggpu_gemm_w4a8(
         }
     }
 
-    PendingGemmTile pending[LGGPU_RT_RING_SLOTS]{};
+    lggpu::rt::gemm::PendingGemm32Tile pending[LGGPU_RT_RING_SLOTS]{};
     unsigned q_head = 0u, q_count = 0u;
     int64_t last_k0[LGGPU_RT_RING_SLOTS];
     int last_kb[LGGPU_RT_RING_SLOTS];
@@ -1119,7 +1057,7 @@ bool lggpu_gemm_w4a8(
 
     auto drain_oldest = [&]() -> bool {
         if (q_count == 0u) return true;
-        const PendingGemmTile pt = pending[q_head];
+        const lggpu::rt::gemm::PendingGemm32Tile pt = pending[q_head];
         q_head = (q_head + 1u) % LGGPU_RT_RING_SLOTS;
         --q_count;
         if (!ring.wait_slot(pt.slot)) return false;
@@ -1138,7 +1076,7 @@ bool lggpu_gemm_w4a8(
             const unsigned cur = static_cast<unsigned>(chunk_idx) % slots_used;
             const int64_t k0 = kidx * k_chunk_max;
             const int64_t kc = std::min(k_chunk_max, k - k0);
-            int kb_stride = pick_gemm32_kb(kc);
+            int kb_stride = lggpu::rt::gemm::pick_gemm32_kb(kc);
             const lggpu_kernel_image* img = try_f32_epi ? load_gemm32_f32_img(kb_stride) : nullptr;
             const bool use_f32_epi = (img != nullptr && kb_stride * 16 >= kc);
             if (!use_f32_epi) img = load_gemm32_i32_img(&kb_stride);
@@ -1183,11 +1121,15 @@ bool lggpu_gemm_w4a8(
             }
 
             uint64_t epi_a_va = 0, epi_w_va = 0, epi_b_va = 0;
-            if (use_f32_epi &&
-                !stage_epi(static_cast<int>(cur), m, m_pad, nc_real, nc_pad, a_scale_buf[cur].data(),
-                           w_scale_buf[cur].data(), bias ? (bias + n0) : nullptr,
-                           &epi_a_va, &epi_w_va, &epi_b_va)) {
-                return false;
+            if (use_f32_epi) {
+                const size_t total = static_cast<size_t>(m_pad) * sizeof(float) +
+                                     2u * static_cast<size_t>(nc_pad) * sizeof(float);
+                if (!ensure_bo(&g_g32.epi[cur], &g_g32.epi_bytes[cur], total)) return false;
+                lggpu::rt::gemm::stage_gemm32_epi(
+                    static_cast<float*>(g_g32.epi[cur]->cpu), g_g32.epi[cur]->va,
+                    m, m_pad, nc_real, nc_pad, a_scale_buf[cur].data(),
+                    w_scale_buf[cur].data(), bias ? (bias + n0) : nullptr,
+                    &epi_a_va, &epi_w_va, &epi_b_va);
             }
             std::memset(g_g32.tickets[cur]->cpu, 0, t_bytes);
 
@@ -1208,7 +1150,8 @@ bool lggpu_gemm_w4a8(
                 return false;
             }
 
-            const PendingGemmTile pt{cur, kidx, n0, nc_real, nc_pad, use_f32_epi, direct_out};
+            const lggpu::rt::gemm::PendingGemm32Tile pt{
+                cur, kidx, n0, nc_real, nc_pad, use_f32_epi, direct_out};
             if (slots_used == 1u) {
                 flush_w4a8_tile(pt, m, n, a_scale_buf, w_scale_buf, bias, out_f32);
             } else {

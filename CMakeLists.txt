@@ -204,5 +204,5 @@ endif()
 install(FILES include/lggpu_rt.h include/lggpu_blas.h include/lggpu_rt_sync.h
     include/lggpu_rt_sync.hpp include/lggpu_rt_mem.h include/lggpu_rt_mem.hpp include/lggpu_rt_host.h
     include/lggpu_rt_cache.h include/lggpu_rt_cache.hpp include/lggpu_rt_image.h include/lggpu_rt_pool.h
-    include/lggpu_rt_outbo.h include/lggpu_rt_pack.h
+    include/lggpu_rt_outbo.h include/lggpu_rt_pack.h include/lggpu_rt_gemm.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

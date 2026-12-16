@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "blas_internal.h"
+#include "lggpu_rt_gemm.hpp"
+#include "lggpu_rt_sync.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -24,6 +26,91 @@ uint32_t f32_bits(float v) {
     std::memcpy(&u, &v, sizeof(u));
     return u;
 }
+
+struct FakeRingOps {
+    static bool acquire() { return true; }
+    static void release() {}
+    static void set_slot(unsigned) {}
+    static bool wait_slot(unsigned) { return true; }
+    template <class Arg>
+    static bool submit(const Arg*) { return true; }
+};
+
+struct FakeW8A8Ops {
+    using KernelHandle = int;
+    std::vector<uint8_t> t[4];
+    std::vector<uint8_t> a[4];
+    std::vector<int32_t> c[4];
+    int pack_a_calls = 0;
+    int launches = 0;
+    int bias_calls = 0;
+    int32_t c_val = 10;
+    lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>* ring_ref = nullptr;
+
+    bool ensure_ticket_bo(unsigned s, size_t bytes) {
+        t[s].assign(bytes, 0xa5u);
+        return true;
+    }
+    bool ensure_a_bo(unsigned s, size_t bytes) {
+        if (a[s].size() < bytes) a[s].resize(bytes, 0);
+        return true;
+    }
+    bool ensure_c_bo(unsigned s, size_t bytes) {
+        c[s].assign((bytes + 3) / 4, 0);
+        return true;
+    }
+    void* slot_ticket_cpu(unsigned s) { return t[s].data(); }
+    uint64_t slot_ticket_va(unsigned s) const { return 0x40000ull + s * 0x10000ull; }
+    uint64_t slot_a_va(unsigned s) const { return 0x100000ull + s * 0x10000ull; }
+    void* slot_c_cpu(unsigned s) { return c[s].data(); }
+    uint64_t slot_c_va(unsigned s) const { return 0x200000ull + s * 0x10000ull; }
+    bool resolve_kernel(bool, int64_t, int* io_kb, bool* use_f32, KernelHandle* kh) const {
+        *use_f32 = false;
+        *io_kb = 128;
+        *kh = 1;
+        return true;
+    }
+    bool compute_geom(int64_t, int64_t, int64_t nc_pad,
+                      uint32_t* gm, uint32_t* gs, uint32_t* rr,
+                      uint32_t* it, uint32_t* gr, uint32_t* gd) const {
+        *gm = 1; *gs = 0; *rr = 1; *it = static_cast<uint32_t>(nc_pad); *gr = 1; *gd = 32;
+        return true;
+    }
+    bool get_b_bo(unsigned, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int,
+                  size_t, bool, uint64_t* out_va) const {
+        *out_va = 0x300000ull;
+        return true;
+    }
+    bool stage_epi(unsigned, int64_t, int64_t, int64_t, int64_t, const float*,
+                   const float*, const float*, uint64_t*, uint64_t*, uint64_t*) const {
+        return true;
+    }
+    void pack_a(const int8_t*, int64_t, int64_t, int64_t, int64_t, int64_t, int, unsigned) {
+        ++pack_a_calls;
+    }
+    bool launch_tile(unsigned cur, bool use_ring, KernelHandle, const uint64_t*,
+                     uint32_t, uint32_t, uint32_t, uint32_t, uint64_t,
+                     int64_t m_r, int64_t nc_pad, int64_t, int64_t, int) {
+        ++launches;
+        for (int64_t i = 0; i < m_r * nc_pad; ++i) c[cur][static_cast<size_t>(i)] = c_val;
+        if (use_ring) ring_ref->track_armed(cur);
+        return true;
+    }
+    void dequant_c_i32_acc(const int32_t*, int64_t, const float*, const float*, float*,
+                           int64_t, int64_t, int64_t, int64_t, int) const {}
+    void add_i32_strided(int32_t* acc, const int32_t* cd, int64_t m_r, int64_t nc_r, int64_t nc_p) const {
+        for (int64_t r = 0; r < m_r; ++r)
+            for (int64_t j = 0; j < nc_r; ++j)
+                acc[r * nc_r + j] += cd[r * nc_p + j];
+    }
+    void dequant_c_i32(const int32_t* acc, const float* asc, const float* wsc,
+                       float* out, int64_t m_r, int64_t n_tot, int64_t n0, int64_t nc_r) const {
+        for (int64_t r = 0; r < m_r; ++r)
+            for (int64_t j = 0; j < nc_r; ++j)
+                out[r * n_tot + n0 + j] = static_cast<float>(acc[r * nc_r + j]) * asc[r] * wsc[j];
+    }
+    void apply_bias(int64_t, int64_t) { ++bias_calls; }
+};
 
 } // namespace
 
@@ -150,6 +237,79 @@ int main(void) {
         CHECK(tracker.pop_oldest_armed(&popped) && popped == exp, "tracker FIFO order across wrap");
     }
     CHECK(!tracker.pop_oldest_armed(&popped), "tracker empty after draining all");
+
+    CHECK(lggpu::rt::gemm::pick_gemm32_kb(16) == 16, "pick_gemm32_kb 16");
+    CHECK(lggpu::rt::gemm::pick_gemm32_kb(1792) == 112, "pick_gemm32_kb 1792");
+    CHECK(lggpu::rt::gemm::pick_gemm32_kb(1800, true) == 112, "pick_gemm32_kb no_kdepth");
+    CHECK(lggpu::rt::gemm::pick_gemm32_chunk_max(64, 4608) == 4608, "chunk_max 4608");
+    CHECK(lggpu::rt::gemm::pick_gemm32_chunk_max(64, 5120) == 4608, "chunk_max 5120");
+    CHECK(lggpu::rt::gemm::pick_gemm32_chunk_max(64, 8960) == 1792, "chunk_max 8960");
+    CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(64) == 64, "fgemm32 kmax 64");
+    CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(64, false) == 512, "fgemm32 kmax min512");
+    CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(2049) == 0, "fgemm32 kmax >2048");
+
+    {
+        float epi[64 + 64 + 64] = {};
+        float a_sc[4] = {1.f, 2.f, 3.f, 4.f};
+        float w_sc[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+        float b_sc[4] = {-1.f, 0.f, 1.f, 2.f};
+        uint64_t ava = 0, wva = 0, bva = 0;
+        lggpu::rt::gemm::stage_gemm32_epi(
+            epi, 0x100000ull, 4, 64, 4, 64, a_sc, w_sc, b_sc, &ava, &wva, &bva);
+        CHECK(ava == 0x100000ull && wva == 0x100100ull && bva == 0x100200ull, "stage_epi VAs");
+        CHECK(epi[0] == 1.f && epi[4] == 0.f && epi[64] == 0.1f && epi[128 + 3] == 2.f, "stage_epi payload");
+
+        float a_src[2 * 4] = {1.f, 2.f, 3.f, 0.f, 4.f, 5.f, 6.f, 0.f};
+        float a_pack[3 * 64] = {};
+        lggpu::rt::gemm::pack_fgemm32_a_k_major(a_src, 2, 64, 3, 4, a_pack);
+        CHECK(a_pack[0 * 64 + 0] == 1.f && a_pack[2 * 64 + 1] == 6.f && a_pack[0 * 64 + 2] == 0.f,
+              "pack_fgemm32_a_k_major");
+
+        float b_src[2 * 3] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}; /* [nc=2][kc=3] */
+        float b_pack[3 * 64] = {};
+        lggpu::rt::gemm::pack_fgemm32_b(b_src, 3, 2, 64, 3, true, b_pack);
+        CHECK(b_pack[0 * 64 + 1] == 4.f && b_pack[2 * 64 + 0] == 3.f && b_pack[1 * 64 + 2] == 0.f,
+              "pack_fgemm32_b transpose");
+
+        float out_tiled[64 * 64] = {};
+        int tile_calls = 0;
+        const bool ok_t = lggpu::rt::gemm::run_fgemm32_tiled_host_accum(
+            64, 64, 2560, out_tiled,
+            [](int64_t, int64_t, int64_t, int64_t) -> const float* {
+                static float dummy = 1.f;
+                return &dummy;
+            },
+            [&](int64_t m, int64_t nc, int64_t kc, int64_t k0, const float*, float* dst_c) {
+                ++tile_calls;
+                for (int64_t i = 0; i < m * nc; ++i) dst_c[i] = (k0 == 0) ? (float)kc : 1.0f;
+                return true;
+            },
+            [](float* acc, const float* tmp, int64_t n) {
+                for (int64_t i = 0; i < n; ++i) acc[i] += tmp[i];
+            });
+        CHECK(ok_t && tile_calls == 2 && out_tiled[0] == 2049.0f && out_tiled[64 * 64 - 1] == 2049.0f,
+              "run_fgemm32_tiled_host_accum 2-K-chunk sum");
+    }
+
+    {
+        lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4> ring;
+        ring.acquire();
+        FakeW8A8Ops w8_ops;
+        w8_ops.ring_ref = &ring;
+
+        std::vector<int8_t> qa(64 * 4608, 1);
+        std::vector<float> asc(64, 0.5f);
+        std::vector<float> wsc(64, 0.25f);
+        std::vector<float> out(64 * 64, 0.0f);
+        /* k=4608 (>1792 when no_kdepth=true => 3 K-chunks) across 2 ring slots */
+        const bool ok_w8 = lggpu::rt::gemm::run_w8a8_prefill<4>(
+            64, 64, 4608, qa.data(), asc.data(), wsc.data(), nullptr, out.data(), 0,
+            2u, true, false, false, w8_ops, ring);
+        CHECK(ok_w8 && w8_ops.launches == 3 && w8_ops.pack_a_calls == 3 && w8_ops.bias_calls == 1,
+              "run_w8a8_prefill 3-K-chunk 2-slot launch/bias counts");
+        CHECK(std::fabs(out[0] - 3.75f) < 1e-5f && std::fabs(out[64 * 64 - 1] - 3.75f) < 1e-5f,
+              "run_w8a8_prefill 3-K-chunk FIFO accumulation");
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "blas_internal_test: %d failures\n", g_failures);

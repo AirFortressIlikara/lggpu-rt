@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "blas_internal.h"
 #include "lggpu_blas.h"
+#include "lggpu_rt_gemm.hpp"
 #include "rt_internal.h"
 
 #include <algorithm>
@@ -37,29 +38,12 @@ bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
     return lggpu_blas_ensure_bo(bo, have, want, 0u, nullptr, nullptr);
 }
 
-int64_t pick_fgemm32_kmax(int64_t kc) {
-    if (kc <= 64) return 64;
-    if (kc <= 256) return 256;
-    static constexpr int64_t tiers[4] = {512, 1024, 1792, 2048};
-    for (int64_t t : tiers) {
-        if (kc <= t) return t;
-    }
-    return 0;
-}
-
 void writeback_fgemm32_slot(unsigned slot, PendingFGemmTile* pending) {
     PendingFGemmTile& p = pending[slot];
     if (!p.valid) return;
     const float* csrc = static_cast<const float*>(g_f32.c[slot]->cpu);
-    for (int64_t r = 0; r < p.m; ++r) {
-        const float* sr = csrc + r * p.n_pad;
-        float* dr = p.c_dst + r * p.ldc;
-        if (!p.accumulate) {
-            std::memcpy(dr, sr, static_cast<size_t>(p.nc) * 4u);
-        } else {
-            for (int64_t col = 0; col < p.nc; ++col) dr[col] += sr[col];
-        }
-    }
+    lggpu::rt::gemm::writeback_fgemm32_tile(
+        csrc, p.m, p.nc, p.n_pad, p.c_dst, p.ldc, p.accumulate);
     p.valid = false;
 }
 
@@ -80,7 +64,7 @@ bool launch_fgemm32_tile_async(
     bool accumulate) {
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t n_pad = ((nc + 63) / 64) * 64;
-    const int64_t kmax = pick_fgemm32_kmax(kc);
+    const int64_t kmax = lggpu::rt::gemm::pick_fgemm32_kmax(kc);
     if (kmax == 0) return false;
 
     char fname[64];
@@ -117,35 +101,10 @@ bool launch_fgemm32_tile_async(
     std::memset(g_f32.c[slot]->cpu, 0, c_bytes);
     std::memset(g_f32.tickets[slot]->cpu, 0, t_bytes);
 
-    /* Pack K-major A[kc][m_pad] */
-    {
-        float* dst = static_cast<float*>(g_f32.a[slot]->cpu);
-        for (int64_t kk = 0; kk < kc; ++kk) {
-            const float* src = a + kk;
-            float* col = dst + kk * m_pad;
-            for (int64_t i = 0; i < m; ++i) {
-                col[i] = src[i * lda];
-            }
-        }
-    }
-
-    /* Pack B[kc][n_pad] */
-    {
-        float* bdst = static_cast<float*>(g_f32.b[slot]->cpu);
-        if (!b_trans_nk) {
-            for (int64_t kk = 0; kk < kc; ++kk) {
-                std::memcpy(bdst + kk * n_pad, b + kk * ldb, static_cast<size_t>(nc) * 4u);
-            }
-        } else {
-            /* b is [nc][k_full] with row stride ldb -> B_nk[col][kk] */
-            for (int64_t kk = 0; kk < kc; ++kk) {
-                float* row = bdst + kk * n_pad;
-                for (int64_t col = 0; col < nc; ++col) {
-                    row[col] = b[col * ldb + kk];
-                }
-            }
-        }
-    }
+    lggpu::rt::gemm::pack_fgemm32_a_k_major(
+        a, m, m_pad, kc, lda, static_cast<float*>(g_f32.a[slot]->cpu));
+    lggpu::rt::gemm::pack_fgemm32_b(
+        b, kc, nc, n_pad, ldb, b_trans_nk, static_cast<float*>(g_f32.b[slot]->cpu));
 
     const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     std::vector<uint8_t> ka(ka_hdr + 16u, 0);
