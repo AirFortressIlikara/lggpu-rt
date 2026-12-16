@@ -224,4 +224,110 @@ inline bool lggpu_blas_run_gemv_and_finish(
     return true;
 }
 
+inline unsigned lggpu_blas_gemv_batch_slots(int64_t m) {
+    if (m <= 1) return 1u;
+    const int64_t cfg = lggpu_rt_env_i64(
+        "LGGPU_GEMV_BATCH_SLOTS", 10, 1, static_cast<int64_t>(LGGPU_RT_RING_SLOTS),
+        static_cast<int64_t>(LGGPU_RT_RING_SLOTS));
+    const int64_t n = std::min(m, cfg);
+    return static_cast<unsigned>(n);
+}
+
+namespace lggpu_rt_detail {
+
+struct AsyncSlotTracker {
+    bool armed[LGGPU_RT_RING_SLOTS] = {};
+    unsigned fifo[LGGPU_RT_RING_SLOTS] = {};
+    unsigned head = 0;
+    unsigned count = 0;
+
+    bool is_armed(unsigned slot) const {
+        return slot < LGGPU_RT_RING_SLOTS && armed[slot];
+    }
+
+    bool mark_armed(unsigned slot) {
+        if (slot >= LGGPU_RT_RING_SLOTS || armed[slot] || count >= LGGPU_RT_RING_SLOTS) {
+            return false;
+        }
+        armed[slot] = true;
+        fifo[(head + count) % LGGPU_RT_RING_SLOTS] = slot;
+        ++count;
+        return true;
+    }
+
+    void mark_disarmed(unsigned slot) {
+        if (slot >= LGGPU_RT_RING_SLOTS || !armed[slot]) return;
+        armed[slot] = false;
+        while (count > 0 && !armed[fifo[head]]) {
+            head = (head + 1u) % LGGPU_RT_RING_SLOTS;
+            --count;
+        }
+    }
+
+    bool pop_oldest_armed(unsigned* out_slot) {
+        while (count > 0) {
+            const unsigned s = fifo[head];
+            head = (head + 1u) % LGGPU_RT_RING_SLOTS;
+            --count;
+            if (armed[s]) {
+                armed[s] = false;
+                if (out_slot) *out_slot = s;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+class AsyncRingGuard {
+public:
+    AsyncRingGuard() = default;
+    AsyncRingGuard(const AsyncRingGuard&) = delete;
+    AsyncRingGuard& operator=(const AsyncRingGuard&) = delete;
+
+    ~AsyncRingGuard() {
+        unsigned s = 0;
+        while (tracker_.pop_oldest_armed(&s)) {
+            if (held_) (void)lggpu_rt_wait_slot(s);
+        }
+        if (held_) {
+            lggpu_rt_set_slot(0u);
+            lggpu_rt_release();
+            held_ = false;
+        }
+    }
+
+    bool acquire() {
+        if (held_) return true;
+        if (lggpu_rt_acquire() != 0) return false;
+        held_ = true;
+        return true;
+    }
+
+    bool wait_slot(unsigned slot) {
+        const unsigned s = slot % LGGPU_RT_RING_SLOTS;
+        if (!tracker_.is_armed(s)) return true;
+        tracker_.mark_disarmed(s);
+        return lggpu_rt_wait_slot(s) == 0;
+    }
+
+    bool submit_slot(unsigned slot, const lggpu_launch_params* lp) {
+        const unsigned s = slot % LGGPU_RT_RING_SLOTS;
+        if (!held_ || !lp) return false;
+        lggpu_rt_set_slot(s);
+        if (lggpu_rt_launch_submit(lp) != 0) return false;
+        return tracker_.mark_armed(s);
+    }
+
+    bool pop_oldest_armed(unsigned* out_slot) {
+        return tracker_.pop_oldest_armed(out_slot);
+    }
+
+private:
+    AsyncSlotTracker tracker_;
+    bool held_ = false;
+};
+
+} // namespace lggpu_rt_detail
+
 #endif /* LGGPU_RT_BLAS_INTERNAL_H */

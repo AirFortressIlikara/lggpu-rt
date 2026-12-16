@@ -220,6 +220,36 @@ bool lggpu_gemv_q6k_multi(
     return g_q6k.run_multi(count, n_list, k, w_q6k_list, x, y_list, bias_list);
 }
 
+bool lggpu_gemv_q6k_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* w_q6k,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias) {
+    const int64_t ys = (y_stride > 0) ? y_stride : n;
+    return lggpu_gemv_q6k_multi_batch(
+        1, m, &n, k, &w_q6k, x, x_stride, &y, &ys, bias ? &bias : nullptr);
+}
+
+bool lggpu_gemv_q6k_multi_batch(
+    int count,
+    int64_t m,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_q6k_list,
+    const float* x,
+    int64_t x_stride,
+    float* const* y_list,
+    const int64_t* y_stride_list,
+    const float* const* bias_list) {
+    return g_q6k.run_multi_batch(
+        count, m, n_list, k, w_q6k_list, x, x_stride, y_list, y_stride_list, bias_list);
+}
+
 bool lggpu_gemv_q6k(
     int64_t n,
     int64_t k,

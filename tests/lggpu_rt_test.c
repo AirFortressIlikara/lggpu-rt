@@ -734,6 +734,242 @@ static int test_env_cache(void) {
     return 0;
 }
 
+static int test_gemm_f32_multi_chunk(void) {
+    const int64_t M = 64, N = 64, K = 2112; /* > 2048 so 2-slot K-chunk ping-pong runs */
+    float* A = (float*)malloc((size_t)(M * K) * sizeof(float));
+    float* B = (float*)malloc((size_t)(N * K) * sizeof(float));
+    float* C_ref = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* C_gpu = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+
+    uint32_t rng = 0x2468ace1u;
+    for (int64_t i = 0; i < M * K; ++i) A[i] = rand_f(&rng, 0.5f);
+    for (int64_t i = 0; i < N * K; ++i) B[i] = rand_f(&rng, 0.5f);
+    for (int64_t i = 0; i < N; ++i) bias[i] = rand_f(&rng, 0.5f);
+
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = bias[n];
+            for (int64_t k = 0; k < K; ++k) acc += (double)A[m * K + k] * (double)B[n * K + k];
+            C_ref[m * N + n] = (float)acc;
+        }
+    }
+
+    int rc = 0;
+    if (!lggpu_gemm_f32(M, N, K, A, K, B, true, C_gpu, bias)) {
+        fprintf(stderr, "FAIL gemm_f32_multi_chunk returned false\n");
+        rc = 1;
+    } else {
+        float max_abs = 0.0f;
+        for (int64_t i = 0; i < M * N; ++i) {
+            float d = fabsf(C_ref[i] - C_gpu[i]);
+            if (d > max_abs) max_abs = d;
+        }
+        double cos = cosine_f32(C_ref, C_gpu, (size_t)(M * N));
+        printf("gemm_f32  64x64x2112: cos=%.7f maxabs=%.6g\n", cos, max_abs);
+        if (!(cos > 0.9999 && max_abs < 2e-2f)) rc = 1;
+    }
+
+    free(A); free(B); free(C_ref); free(C_gpu); free(bias);
+    return rc;
+}
+
+static int test_gemv_i8_batch(void) {
+    const int64_t M = 10, N = 256, K = 512; /* M > 8 exercises 8-slot async wrap */
+    int8_t* W = (int8_t*)malloc((size_t)(N * K));
+    float* S = (float*)malloc((size_t)N * sizeof(float));
+    float* X = (float*)malloc((size_t)(M * K) * sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+    float* Y_ref = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* Y_gpu = (float*)calloc((size_t)(M * N), sizeof(float));
+
+    uint32_t rng = 0x31415926u;
+    for (int64_t i = 0; i < N * K; ++i) W[i] = (int8_t)((int32_t)(xorshift32(&rng) % 121) - 60);
+    for (int64_t i = 0; i < N; ++i) {
+        S[i] = 0.01f + fabsf(rand_f(&rng, 0.04f));
+        bias[i] = rand_f(&rng, 0.25f);
+    }
+    for (int64_t i = 0; i < M * K; ++i) X[i] = rand_f(&rng, 1.0f);
+
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < K; ++k) acc += (double)W[n * K + k] * (double)X[m * K + k];
+            Y_ref[m * N + n] = (float)(acc * S[n] + bias[n]);
+        }
+    }
+
+    int rc = 0;
+    if (!lggpu_gemv_i8_batch(M, N, K, W, S, X, K, Y_gpu, N, bias)) {
+        fprintf(stderr, "FAIL gemv_i8_batch returned false\n");
+        rc = 1;
+    } else {
+        float max_abs = 0.0f;
+        for (int64_t i = 0; i < M * N; ++i) {
+            float d = fabsf(Y_ref[i] - Y_gpu[i]);
+            if (d > max_abs) max_abs = d;
+        }
+        double cos = cosine_f32(Y_ref, Y_gpu, (size_t)(M * N));
+        printf("gemv_i8_batch 10x256x512: cos=%.7f maxabs=%.6g\n", cos, max_abs);
+        if (!(cos > 0.99999 && max_abs < 2e-3f)) rc = 1;
+    }
+
+    lggpu_blas_forget_weight(W);
+    free(W); free(S); free(X); free(bias); free(Y_ref); free(Y_gpu);
+    return rc;
+}
+
+static int test_gemv_q4k_multi_batch(void) {
+    const int64_t M = 10, N0 = 270, N1 = 150, K = 512;
+    const int64_t sbs = K / 256;
+    uint32_t rng = 0x76543210u;
+    test_q4k_blk* w0 = (test_q4k_blk*)malloc((size_t)(N0 * sbs) * sizeof(test_q4k_blk));
+    test_q4k_blk* w1 = (test_q4k_blk*)malloc((size_t)(N1 * sbs) * sizeof(test_q4k_blk));
+    float* x = (float*)malloc((size_t)(M * K) * sizeof(float));
+    float* y0_ref = (float*)malloc((size_t)(M * N0) * sizeof(float));
+    float* y1_ref = (float*)malloc((size_t)(M * N1) * sizeof(float));
+    float* y0_gpu = (float*)calloc((size_t)(M * N0), sizeof(float));
+    float* y1_gpu = (float*)calloc((size_t)(M * N1), sizeof(float));
+    float* b0 = (float*)malloc((size_t)N0 * sizeof(float));
+    float* b1 = (float*)malloc((size_t)N1 * sizeof(float));
+
+    for (int64_t i = 0; i < M * K; ++i) x[i] = rand_f(&rng, 1.0f);
+    for (int64_t i = 0; i < N0; ++i) b0[i] = rand_f(&rng, 0.25f);
+    for (int64_t i = 0; i < N1; ++i) b1[i] = rand_f(&rng, 0.25f);
+
+    for (int p = 0; p < 2; ++p) {
+        test_q4k_blk* wp = (p == 0) ? w0 : w1;
+        int64_t np = (p == 0) ? N0 : N1;
+        for (int64_t c = 0; c < np; ++c) {
+            for (int64_t sb = 0; sb < sbs; ++sb) {
+                test_q4k_blk* blk = &wp[c * sbs + sb];
+                blk->d = f32_to_f16_rt(0.004f + fabsf(rand_f(&rng, 0.012f)));
+                blk->dmin = f32_to_f16_rt(0.002f + fabsf(rand_f(&rng, 0.008f)));
+                for (int i = 0; i < 12; ++i) blk->scales[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+                for (int i = 0; i < 128; ++i) blk->qs[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+            }
+        }
+    }
+    for (int64_t m = 0; m < M; ++m) {
+        const float* xm = x + m * K;
+        for (int p = 0; p < 2; ++p) {
+            const test_q4k_blk* wp = (p == 0) ? w0 : w1;
+            int64_t np = (p == 0) ? N0 : N1;
+            float* yref = ((p == 0) ? y0_ref : y1_ref) + m * np;
+            const float* bp = (p == 0) ? b0 : b1;
+            for (int64_t c = 0; c < np; ++c) {
+                double acc = bp[c];
+                for (int64_t sb = 0; sb < sbs; ++sb) {
+                    const test_q4k_blk* blk = &wp[c * sbs + sb];
+                    float d = f16_to_f32_rt(blk->d), dm = f16_to_f32_rt(blk->dmin);
+                    const uint8_t* q = blk->qs;
+                    int is = 0;
+                    for (int j = 0; j < 256; j += 64) {
+                        uint8_t sc0 = (is < 4) ? (blk->scales[is] & 63) : ((blk->scales[is + 4] & 0xF) | ((blk->scales[is - 4] >> 6) << 4));
+                        uint8_t m0  = (is < 4) ? (blk->scales[is + 4] & 63) : ((blk->scales[is + 4] >> 4) | ((blk->scales[is] >> 6) << 4));
+                        int is1 = is + 1;
+                        uint8_t sc1 = (is1 < 4) ? (blk->scales[is1] & 63) : ((blk->scales[is1 + 4] & 0xF) | ((blk->scales[is1 - 4] >> 6) << 4));
+                        uint8_t m1  = (is1 < 4) ? (blk->scales[is1 + 4] & 63) : ((blk->scales[is1 + 4] >> 4) | ((blk->scales[is1] >> 6) << 4));
+                        for (int l = 0; l < 32; ++l) {
+                            acc += (d * sc0 * (q[l] & 0xF) - dm * m0) * xm[sb * 256 + j + l];
+                            acc += (d * sc1 * (q[l] >> 4)  - dm * m1) * xm[sb * 256 + j + 32 + l];
+                        }
+                        q += 32;
+                        is += 2;
+                    }
+                }
+                yref[c] = (float)acc;
+            }
+        }
+    }
+
+    const int64_t ns[2] = {N0, N1};
+    const void* ws[2] = {w0, w1};
+    float* ys[2] = {y0_gpu, y1_gpu};
+    const int64_t y_strides[2] = {N0, N1};
+    const float* bs[2] = {b0, b1};
+    int rc = 0;
+    if (!lggpu_gemv_q4k_multi_batch(2, M, ns, K, ws, x, K, ys, y_strides, bs)) {
+        fprintf(stderr, "FAIL gemv_q4k_multi_batch returned false\n");
+        rc = 1;
+    } else {
+        double c0 = cosine_f32(y0_ref, y0_gpu, (size_t)(M * N0));
+        double c1 = cosine_f32(y1_ref, y1_gpu, (size_t)(M * N1));
+        printf("gemv_q4k_multi_batch 10x(270+150)x512: cos0=%.7f cos1=%.7f\n", c0, c1);
+        if (!(c0 > 0.9999 && c1 > 0.9999)) rc = 1;
+    }
+
+    lggpu_blas_invalidate_range(w0, 1);
+    lggpu_blas_invalidate_range(w1, 1);
+    free(w0); free(w1); free(x); free(y0_ref); free(y1_ref); free(y0_gpu); free(y1_gpu); free(b0); free(b1);
+    return rc;
+}
+
+static int test_gemv_q6k_batch(void) {
+    const int64_t M = 10, N = 270, K = 512;
+    const int64_t sbs = K / 256;
+    uint32_t rng = 0x9e3779b9u;
+    test_q6k_blk* w = (test_q6k_blk*)malloc((size_t)(N * sbs) * sizeof(test_q6k_blk));
+    float* x = (float*)malloc((size_t)(M * K) * sizeof(float));
+    float* y_ref = (float*)malloc((size_t)(M * N) * sizeof(float));
+    float* y_gpu = (float*)calloc((size_t)(M * N), sizeof(float));
+    float* bias = (float*)malloc((size_t)N * sizeof(float));
+
+    for (int64_t i = 0; i < M * K; ++i) x[i] = rand_f(&rng, 1.0f);
+    for (int64_t c = 0; c < N; ++c) {
+        bias[c] = rand_f(&rng, 0.25f);
+        for (int64_t sb = 0; sb < sbs; ++sb) {
+            test_q6k_blk* blk = &w[c * sbs + sb];
+            blk->d = f32_to_f16_rt(0.003f + fabsf(rand_f(&rng, 0.01f)));
+            for (int i = 0; i < 16; ++i) blk->scales[i] = (int8_t)((int)(xorshift32(&rng) % 121) - 60);
+            for (int i = 0; i < 128; ++i) blk->ql[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+            for (int i = 0; i < 64; ++i) blk->qh[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+        }
+    }
+    for (int64_t m = 0; m < M; ++m) {
+        const float* xm = x + m * K;
+        float* yref = y_ref + m * N;
+        for (int64_t c = 0; c < N; ++c) {
+            double acc = bias[c];
+            for (int64_t sb = 0; sb < sbs; ++sb) {
+                const test_q6k_blk* blk = &w[c * sbs + sb];
+                float d = f16_to_f32_rt(blk->d);
+                const uint8_t* ql = blk->ql;
+                const uint8_t* qh = blk->qh;
+                const int8_t* sc = blk->scales;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int q1 = (int)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        int q3 = (int)((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        int q4 = (int)((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        acc += d * sc[is + 0] * q1 * xm[sb * 256 + n + l +  0];
+                        acc += d * sc[is + 2] * q2 * xm[sb * 256 + n + l + 32];
+                        acc += d * sc[is + 4] * q3 * xm[sb * 256 + n + l + 64];
+                        acc += d * sc[is + 6] * q4 * xm[sb * 256 + n + l + 96];
+                    }
+                    ql += 64; qh += 32; sc += 8;
+                }
+            }
+            yref[c] = (float)acc;
+        }
+    }
+
+    int rc = 0;
+    if (!lggpu_gemv_q6k_batch(M, N, K, w, x, K, y_gpu, N, bias)) {
+        fprintf(stderr, "FAIL gemv_q6k_batch returned false\n");
+        rc = 1;
+    } else {
+        double cos = cosine_f32(y_ref, y_gpu, (size_t)(M * N));
+        printf("gemv_q6k_batch 10x270x512: cos=%.7f\n", cos);
+        if (!(cos > 0.9999)) rc = 1;
+    }
+    lggpu_blas_invalidate_range(w, 1);
+    free(w); free(x); free(y_ref); free(y_gpu); free(bias);
+    return rc;
+}
+
 static int test_launch_lock_recursion(void) {
     const int rc1 = lggpu_rt_acquire();
     const int rc2 = (rc1 == 0) ? lggpu_rt_acquire() : -1;
@@ -777,11 +1013,15 @@ int main(void) {
     rc |= test_env_cache();
     rc |= test_launch_lock_recursion();
     rc |= test_gemm_f32();
+    rc |= test_gemm_f32_multi_chunk();
     rc |= test_gemm_i8_raw();
     rc |= test_gemv_i8();
+    rc |= test_gemv_i8_batch();
     rc |= test_gemv_i4();
     rc |= test_gemv_q4k();
+    rc |= test_gemv_q4k_multi_batch();
     rc |= test_gemv_q6k();
+    rc |= test_gemv_q6k_batch();
     rc |= test_gemm_w8a8();
     rc |= test_gemm_w8a8_k5120();
     rc |= test_gemm_w8a8_outlier();

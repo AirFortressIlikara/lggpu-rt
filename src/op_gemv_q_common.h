@@ -128,13 +128,33 @@ public:
         const float* x,
         float* const* y_list,
         const float* const* bias_list) {
-        if (count <= 0 || count > kQGemvMaxMulti || !n_list || !w_list || !x || !y_list) {
+        return run_multi_batch(
+            count, 1, n_list, k, w_list, x, k, y_list, n_list, bias_list);
+    }
+
+    bool run_multi_batch(
+        int count,
+        int64_t m,
+        const int64_t* n_list,
+        int64_t k,
+        const void* const* w_list,
+        const float* x,
+        int64_t x_stride,
+        float* const* y_list,
+        const int64_t* y_stride_list,
+        const float* const* bias_list) {
+        if (m <= 0 || count <= 0 || count > kQGemvMaxMulti || !n_list || !w_list || !x || !y_list) {
             return false;
         }
         if (k <= 0 || (k % 256) != 0) return false;
+        const int64_t xs = (x_stride > 0) ? x_stride : k;
+        if (xs < k) return false;
+        int64_t ys[kQGemvMaxMulti] = {};
         int64_t n_total = 0;
         for (int i = 0; i < count; ++i) {
             if (n_list[i] <= 0 || !w_list[i] || !y_list[i]) return false;
+            ys[i] = (y_stride_list && y_stride_list[i] > 0) ? y_stride_list[i] : n_list[i];
+            if (ys[i] < n_list[i]) return false;
             n_total += n_list[i];
         }
         const int64_t tiles = (n_total + 31) / 32;
@@ -234,48 +254,27 @@ public:
         const size_t cnt_off =
             lggpu_blas_align64(y_off + static_cast<size_t>(split_k) * static_cast<size_t>(np) * 4u);
         const size_t work_need = cnt_off + kQGemvCntBytes;
+        const size_t slot_stride = lggpu_blas_align64(work_need);
+        const unsigned slots_used = lggpu_blas_gemv_batch_slots(m);
 
         std::lock_guard<std::mutex> lk(mu_);
-        if (!lggpu_blas_ensure_bo(&work_bo_, &work_cap_, work_need, size_t(128u << 10), nullptr, nullptr)) {
+        const size_t total_work = (m == 1) ? work_need : static_cast<size_t>(slots_used) * slot_stride;
+        if (!lggpu_blas_ensure_bo(&work_bo_, &work_cap_, total_work, size_t(128u << 10), nullptr, nullptr)) {
             return false;
         }
-
-        uint8_t* wcpu = static_cast<uint8_t*>(work_bo_->cpu);
-        const uint64_t wva = work_bo_->va;
-
-        Traits::quantize_x(
-            x,
-            sbs,
-            reinterpret_cast<uint64_t*>(wcpu + xq_off),
-            reinterpret_cast<int32_t*>(wcpu + xsum_off),
-            reinterpret_cast<float*>(wcpu + xd_off));
-
-        lggpu_blas_zero_gemv_counters(wcpu + cnt_off);
 
         const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
         const uint32_t ka_bytes = ka_hdr + 16u;
         if (ka_bytes > 512u) return false;
-        uint8_t ka[512];
-        std::memset(ka, 0, ka_bytes);
 
+        uint32_t ptr_off[8] = {};
         uint32_t n_off = 0, np_off = 0, sbs_off = 0, split_off = 0;
         const uint32_t argc = lggpu_rt_kernel_arg_count(img);
         for (uint32_t i = 0; i < argc; ++i) {
             lggpu_kernel_arg_desc ad{};
             if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka_bytes) return false;
-            if (ad.kind == 1) {
-                uint64_t va = 0;
-                switch (i) {
-                    case 0: va = w_base_va; break;
-                    case 1: va = w_base_va + arg1_off; break;
-                    case 2: va = w_base_va + arg2_off; break;
-                    case 3: va = wva + xq_off; break;
-                    case 4: va = wva + xsum_off; break;
-                    case 5: va = wva + xd_off; break;
-                    case 6: va = wva + y_off; break;
-                    default: va = wva + cnt_off; break;
-                }
-                std::memcpy(ka + ad.off, &va, 8);
+            if (ad.kind == 1 && i < 8u) {
+                ptr_off[i] = ad.off;
             } else if (i == 8) {
                 n_off = ad.off;
             } else if (i == 9) {
@@ -286,64 +285,152 @@ public:
                 split_off = ad.off;
             }
         }
-        const uint32_t n32 = static_cast<uint32_t>(n_total);
-        const uint32_t np32 = static_cast<uint32_t>(np);
-        const uint32_t sbs32 = static_cast<uint32_t>(sbs);
-        std::memcpy(ka + n_off, &n32, 4);
-        std::memcpy(ka + np_off, &np32, 4);
-        std::memcpy(ka + sbs_off, &sbs32, 4);
-        std::memcpy(ka + split_off, &split_shift, 4);
 
         const uint32_t wg_x = 32u;
         const uint32_t items = static_cast<uint32_t>(tiles * split_k * 32u);
-        lggpu_rt_write_record(ka, ka_hdr - 100u, items, 1u, wg_x);
+        const uint32_t n32 = static_cast<uint32_t>(n_total);
+        const uint32_t np32 = static_cast<uint32_t>(np);
+        const uint32_t sbs32 = static_cast<uint32_t>(sbs);
+        uint8_t* wcpu = static_cast<uint8_t*>(work_bo_->cpu);
+        const uint64_t wva = work_bo_->va;
 
-        lggpu_launch_params lp;
-        lggpu_blas_init_launch_params(&lp, img, 0u, 512u, ka, ka_bytes, items, wg_x, true);
+        auto fill_ka_for_slice = [&](uint8_t* ka, uint64_t slice_va) {
+            std::memset(ka, 0, ka_bytes);
+            const uint64_t ptr_vals[8] = {
+                w_base_va,
+                w_base_va + arg1_off,
+                w_base_va + arg2_off,
+                slice_va + xq_off,
+                slice_va + xsum_off,
+                slice_va + xd_off,
+                slice_va + y_off,
+                slice_va + cnt_off};
+            for (uint32_t i = 0; i < 8u && i < argc; ++i) {
+                std::memcpy(ka + ptr_off[i], &ptr_vals[i], 8);
+            }
+            std::memcpy(ka + n_off, &n32, 4);
+            std::memcpy(ka + np_off, &np32, 4);
+            std::memcpy(ka + sbs_off, &sbs32, 4);
+            std::memcpy(ka + split_off, &split_shift, 4);
+            lggpu_rt_write_record(ka, ka_hdr - 100u, items, 1u, wg_x);
+        };
 
-        const int rc = lggpu_rt_launch_run(&lp);
-        if (rc != 0) {
-            lggpu_rt_log(
-                LGGPU_RT_LOG_ERROR,
-                "lggpu-rt: %s launch rc=%d (n=%lld k=%lld)\n",
-                Traits::kLogName,
-                rc,
-                static_cast<long long>(n_total),
-                static_cast<long long>(k));
-            return false;
+        auto finish_row = [&](int64_t row_idx, uint8_t* slice_cpu) {
+            const float* y_src = reinterpret_cast<const float*>(slice_cpu + y_off);
+            int64_t row_off = 0;
+            for (int i = 0; i < count; ++i) {
+                const int64_t ni = n_list[i];
+                float* dst = y_list[i] + row_idx * ys[i];
+                if (split_k == 1u) {
+                    std::memcpy(dst, y_src + row_off, static_cast<size_t>(ni) * 4u);
+                } else {
+                    const float* p0 = y_src + row_off;
+                    const float* p1 = p0 + np;
+                    int64_t j = 0;
+                    for (; j + 4 <= ni; j += 4) {
+                        v4f sum = load_v4f(p0 + j) + load_v4f(p1 + j);
+                        for (uint32_t p = 2u; p < split_k; ++p) {
+                            sum += load_v4f(
+                                y_src + static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j);
+                        }
+                        std::memcpy(dst + j, &sum, 16);
+                    }
+                    for (; j < ni; ++j) {
+                        float sum = p0[j] + p1[j];
+                        for (uint32_t p = 2u; p < split_k; ++p) {
+                            sum += y_src[static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j];
+                        }
+                        dst[j] = sum;
+                    }
+                }
+                if (bias_list && bias_list[i]) {
+                    lggpu_add_bias_rows_strided_f32(dst, ni, bias_list[i], 1, ni);
+                }
+                row_off += ni;
+            }
+        };
+
+        if (m == 1) {
+            uint8_t ka[512];
+            fill_ka_for_slice(ka, wva);
+            Traits::quantize_x(
+                x, sbs,
+                reinterpret_cast<uint64_t*>(wcpu + xq_off),
+                reinterpret_cast<int32_t*>(wcpu + xsum_off),
+                reinterpret_cast<float*>(wcpu + xd_off));
+            lggpu_blas_zero_gemv_counters(wcpu + cnt_off);
+            lggpu_launch_params lp;
+            lggpu_blas_init_launch_params(&lp, img, 0u, 512u, ka, ka_bytes, items, wg_x, true);
+            const int rc = lggpu_rt_launch_run(&lp);
+            if (rc != 0) {
+                lggpu_rt_log(
+                    LGGPU_RT_LOG_ERROR,
+                    "lggpu-rt: %s launch rc=%d (n=%lld k=%lld)\n",
+                    Traits::kLogName, rc,
+                    static_cast<long long>(n_total), static_cast<long long>(k));
+                return false;
+            }
+            finish_row(0, wcpu);
+            return true;
         }
 
-        const float* y_src = reinterpret_cast<const float*>(wcpu + y_off);
-        int64_t row_off = 0;
-        for (int i = 0; i < count; ++i) {
-            const int64_t ni = n_list[i];
-            if (split_k == 1u) {
-                std::memcpy(y_list[i], y_src + row_off, static_cast<size_t>(ni) * 4u);
-            } else {
-                float* dst = y_list[i];
-                const float* p0 = y_src + row_off;
-                const float* p1 = p0 + np;
-                int64_t j = 0;
-                for (; j + 4 <= ni; j += 4) {
-                    v4f sum = load_v4f(p0 + j) + load_v4f(p1 + j);
-                    for (uint32_t p = 2u; p < split_k; ++p) {
-                        sum += load_v4f(
-                            y_src + static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j);
-                    }
-                    std::memcpy(dst + j, &sum, 16);
-                }
-                for (; j < ni; ++j) {
-                    float sum = p0[j] + p1[j];
-                    for (uint32_t p = 2u; p < split_k; ++p) {
-                        sum += y_src[static_cast<size_t>(p) * static_cast<size_t>(np) + row_off + j];
-                    }
-                    dst[j] = sum;
-                }
+        uint8_t ka_slots[LGGPU_RT_RING_SLOTS][512];
+        for (unsigned s = 0; s < slots_used; ++s) {
+            fill_ka_for_slice(ka_slots[s], wva + static_cast<uint64_t>(s) * slot_stride);
+        }
+
+        AsyncRingGuard ring;
+        if (!ring.acquire()) return false;
+
+        if (slots_used == 1u) {
+            for (int64_t r = 0; r < m; ++r) {
+                Traits::quantize_x(
+                    x + r * xs, sbs,
+                    reinterpret_cast<uint64_t*>(wcpu + xq_off),
+                    reinterpret_cast<int32_t*>(wcpu + xsum_off),
+                    reinterpret_cast<float*>(wcpu + xd_off));
+                lggpu_blas_zero_gemv_counters(wcpu + cnt_off);
+                __sync_synchronize();
+                lggpu_launch_params lp;
+                lggpu_blas_init_launch_params(&lp, img, 0u, 512u, ka_slots[0], ka_bytes, items, wg_x, true);
+                if (lggpu_rt_launch_run(&lp) != 0) return false;
+                finish_row(r, wcpu);
             }
-            if (bias_list && bias_list[i]) {
-                lggpu_add_bias_rows_strided_f32(y_list[i], ni, bias_list[i], 1, ni);
+            return true;
+        }
+
+        for (int64_t r = 0; r < m; ++r) {
+            const unsigned s = static_cast<unsigned>(r % slots_used);
+            const size_t slice_off = static_cast<size_t>(s) * slot_stride;
+            uint8_t* slice_cpu = wcpu + slice_off;
+            if (r >= static_cast<int64_t>(slots_used)) {
+                if (!ring.wait_slot(s)) return false;
+                finish_row(r - static_cast<int64_t>(slots_used), slice_cpu);
             }
-            row_off += ni;
+            Traits::quantize_x(
+                x + r * xs, sbs,
+                reinterpret_cast<uint64_t*>(slice_cpu + xq_off),
+                reinterpret_cast<int32_t*>(slice_cpu + xsum_off),
+                reinterpret_cast<float*>(slice_cpu + xd_off));
+            lggpu_blas_zero_gemv_counters(slice_cpu + cnt_off);
+            __sync_synchronize();
+            lggpu_launch_params lp;
+            lggpu_blas_init_launch_params(&lp, img, s, 512u, ka_slots[s], ka_bytes, items, wg_x, true);
+            if (!ring.submit_slot(s, &lp)) {
+                lggpu_rt_log(
+                    LGGPU_RT_LOG_ERROR,
+                    "lggpu-rt: %s batch submit failed (row=%lld/%lld n=%lld k=%lld)\n",
+                    Traits::kLogName, static_cast<long long>(r), static_cast<long long>(m),
+                    static_cast<long long>(n_total), static_cast<long long>(k));
+                return false;
+            }
+        }
+
+        const int64_t tail = std::min<int64_t>(m, slots_used);
+        for (int64_t r = m - tail; r < m; ++r) {
+            const unsigned s = static_cast<unsigned>(r % slots_used);
+            if (!ring.wait_slot(s)) return false;
+            finish_row(r, wcpu + static_cast<size_t>(s) * slot_stride);
         }
         return true;
     }

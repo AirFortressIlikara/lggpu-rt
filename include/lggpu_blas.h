@@ -39,6 +39,17 @@ bool lggpu_gemv_i8(
     const float* bias,
     uint64_t scale_va,
     uint64_t y_va);
+bool lggpu_gemv_i8_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const int8_t* w_nk,
+    const float* scale,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias);
 
 bool lggpu_gemv_i4_preferred(int64_t n, int64_t k);
 bool lggpu_gemv_i4_geometry(int64_t n, int64_t k, int64_t* out_ktier, int64_t* out_npad);
@@ -73,6 +84,27 @@ bool lggpu_gemv_q4k_multi(
     const float* x,
     float* const* y_list,
     const float* const* bias_list);
+bool lggpu_gemv_q4k_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* w_q4k,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias);
+bool lggpu_gemv_q4k_multi_batch(
+    int count,
+    int64_t m,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_q4k_list,
+    const float* x,
+    int64_t x_stride,
+    float* const* y_list,
+    const int64_t* y_stride_list,
+    const float* const* bias_list);
 
 /* Native Q6_K GEMV: w_q6k points to raw ggml block_q6_K rows [n][k/256] (210 B per 256 weights).
  * Requires k % 256 == 0. Optional y_va (0 = staging BO). */
@@ -92,6 +124,27 @@ bool lggpu_gemv_q6k_multi(
     const void* const* w_q6k_list,
     const float* x,
     float* const* y_list,
+    const float* const* bias_list);
+bool lggpu_gemv_q6k_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* w_q6k,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias);
+bool lggpu_gemv_q6k_multi_batch(
+    int count,
+    int64_t m,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_q6k_list,
+    const float* x,
+    int64_t x_stride,
+    float* const* y_list,
+    const int64_t* y_stride_list,
     const float* const* bias_list);
 
 /* ---- Prefill & General GEMM --------------------------------------------- */

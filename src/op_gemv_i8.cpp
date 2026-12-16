@@ -323,17 +323,25 @@ bool lggpu_gemv_i8_register_inplace(const void* w_ptr, uint64_t w_va, size_t w_b
     return true;
 }
 
-bool lggpu_gemv_i8(
+namespace {
+
+bool gemv_i8_batch_impl(
+    int64_t m,
     int64_t n,
     int64_t k,
     const int8_t* w_nk,
     const float* scale,
     const float* x,
+    int64_t x_stride,
     float* y,
+    int64_t y_stride,
     const float* bias,
     uint64_t scale_va,
     uint64_t y_va) {
-    if (!w_nk || !scale || !x || n <= 0 || k <= 0) return false;
+    if (!w_nk || !scale || !x || m <= 0 || n <= 0 || k <= 0) return false;
+    const int64_t xs = (x_stride > 0) ? x_stride : k;
+    const int64_t ys = (y_stride > 0) ? y_stride : n;
+    if (xs < k || ys < n) return false;
     if (lggpu_rt_init() != 0) return false;
 
     int64_t k_tier = 0, np = 0, waves = 0;
@@ -355,20 +363,18 @@ bool lggpu_gemv_i8(
 
     const uint64_t use_s_va = (scale_va != 0 && n == np) ? scale_va : cached_s_va;
     const bool direct_s = (use_s_va != 0);
-    const bool direct_y = (y_va != 0 && n == np);
-    if (!ensure_bo(&g_gemv_i8.x, &g_gemv_i8.x_bytes, static_cast<size_t>(k_tier + 1) * 4u) ||
+    const bool direct_y = (m == 1 && y_va != 0 && n == np);
+    const unsigned slots_used = (m == 1) ? 1u : lggpu_blas_gemv_batch_slots(m);
+    const size_t x_slot_bytes = lggpu_blas_align64(static_cast<size_t>(k_tier + 1) * 4u);
+    const size_t y_slot_bytes = lggpu_blas_align64(static_cast<size_t>(np) * 4u);
+    const size_t cnt_slot_bytes = 64u << 10;
+
+    if (!ensure_bo(&g_gemv_i8.x, &g_gemv_i8.x_bytes, static_cast<size_t>(slots_used) * x_slot_bytes) ||
         (!direct_s && !ensure_bo(&g_gemv_i8.s, &g_gemv_i8.s_bytes, static_cast<size_t>(np) * 4u)) ||
-        (!direct_y && !ensure_bo(&g_gemv_i8.y, &g_gemv_i8.y_bytes, static_cast<size_t>(np) * 4u)) ||
-        !ensure_bo(&g_gemv_i8.cnt, &g_gemv_i8.cnt_bytes, 64u << 10)) {
+        (!direct_y && !ensure_bo(&g_gemv_i8.y, &g_gemv_i8.y_bytes, static_cast<size_t>(slots_used) * y_slot_bytes)) ||
+        !ensure_bo(&g_gemv_i8.cnt, &g_gemv_i8.cnt_bytes, static_cast<size_t>(slots_used) * cnt_slot_bytes)) {
         return false;
     }
-
-    float* x_dev = static_cast<float*>(g_gemv_i8.x->cpu);
-    std::memcpy(x_dev, x, static_cast<size_t>(k) * 4u);
-    if (k_tier > k) {
-        std::memset(x_dev + k, 0, static_cast<size_t>(k_tier - k) * 4u);
-    }
-    x_dev[k_tier] = -128.0f * lggpu_lsx_sum_f32(x, k);
 
     if (!direct_s) {
         std::memcpy(g_gemv_i8.s->cpu, scale, static_cast<size_t>(n) * 4u);
@@ -378,45 +384,133 @@ bool lggpu_gemv_i8(
         }
     }
 
-    lggpu_blas_zero_gemv_counters(g_gemv_i8.cnt->cpu);
-
     const uint32_t ka_bytes_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     const size_t ka_bytes = static_cast<size_t>(ka_bytes_hdr) + 16u;
-    uint8_t ka_stack[512];
-    std::vector<uint8_t> ka_heap;
-    uint8_t* ka = ka_stack;
-    if (ka_bytes <= sizeof(ka_stack)) {
-        std::memset(ka, 0, ka_bytes);
-    } else {
-        ka_heap.assign(ka_bytes, 0);
-        ka = ka_heap.data();
-    }
-    const uint64_t ptrs[7] = {
-        w_va,
-        g_gemv_i8.x->va,
-        direct_y ? y_va : g_gemv_i8.y->va,
-        direct_s ? use_s_va : g_gemv_i8.s->va,
-        g_gemv_i8.cnt->va,
-        static_cast<uint64_t>(np),
-        static_cast<uint64_t>(np)};
+    if (ka_bytes > 512u) return false;
     const uint32_t items = static_cast<uint32_t>(waves * 32);
-    if (!lggpu_rt_kernel_build_kernarg(
-            img, ptrs, 7u, ka, ka_bytes, items, 1u, 32u)) {
-        return false;
+
+    auto prep_row = [&](int64_t r, unsigned slot) {
+        const size_t x_off = static_cast<size_t>(slot) * x_slot_bytes;
+        const size_t cnt_off = static_cast<size_t>(slot) * cnt_slot_bytes;
+        float* x_dev = reinterpret_cast<float*>(static_cast<uint8_t*>(g_gemv_i8.x->cpu) + x_off);
+        const float* xr = x + r * xs;
+        std::memcpy(x_dev, xr, static_cast<size_t>(k) * 4u);
+        if (k_tier > k) {
+            std::memset(x_dev + k, 0, static_cast<size_t>(k_tier - k) * 4u);
+        }
+        x_dev[k_tier] = -128.0f * lggpu_lsx_sum_f32(xr, k);
+        lggpu_blas_zero_gemv_counters(static_cast<uint8_t*>(g_gemv_i8.cnt->cpu) + cnt_off);
+    };
+
+    auto finish_row = [&](int64_t r, unsigned slot) {
+        if (!y) return;
+        float* dst = y + r * ys;
+        if (!direct_y) {
+            const uint8_t* y_src =
+                static_cast<const uint8_t*>(g_gemv_i8.y->cpu) + static_cast<size_t>(slot) * y_slot_bytes;
+            std::memcpy(dst, y_src, static_cast<size_t>(n) * 4u);
+        }
+        if (bias) {
+            lggpu_add_bias_rows_strided_f32(dst, n, bias, 1, n);
+        }
+    };
+
+    auto build_slot_ka = [&](unsigned slot, uint8_t* ka) {
+        std::memset(ka, 0, ka_bytes);
+        const uint64_t ptrs[7] = {
+            w_va,
+            g_gemv_i8.x->va + static_cast<uint64_t>(slot) * x_slot_bytes,
+            direct_y ? y_va : (g_gemv_i8.y->va + static_cast<uint64_t>(slot) * y_slot_bytes),
+            direct_s ? use_s_va : g_gemv_i8.s->va,
+            g_gemv_i8.cnt->va + static_cast<uint64_t>(slot) * cnt_slot_bytes,
+            static_cast<uint64_t>(np),
+            static_cast<uint64_t>(np)};
+        return lggpu_rt_kernel_build_kernarg(img, ptrs, 7u, ka, ka_bytes, items, 1u, 32u);
+    };
+
+    if (m == 1) {
+        uint8_t ka[512];
+        if (!build_slot_ka(0u, ka)) return false;
+        prep_row(0, 0u);
+        return lggpu_blas_run_gemv_and_finish(
+            "gemv_i8", img, ka, ka_bytes, items,
+            g_gemv_i8.y ? g_gemv_i8.y->cpu : nullptr, direct_y, y, bias, n, k);
     }
 
-    return lggpu_blas_run_gemv_and_finish(
-        "gemv_i8",
-        img,
-        ka,
-        ka_bytes,
-        items,
-        g_gemv_i8.y ? g_gemv_i8.y->cpu : nullptr,
-        direct_y,
-        y,
-        bias,
-        n,
-        k);
+    uint8_t ka_slots[LGGPU_RT_RING_SLOTS][512];
+    for (unsigned s = 0; s < slots_used; ++s) {
+        if (!build_slot_ka(s, ka_slots[s])) return false;
+    }
+
+    if (slots_used == 1u) {
+        for (int64_t r = 0; r < m; ++r) {
+            prep_row(r, 0u);
+            __sync_synchronize();
+            lggpu_launch_params lp;
+            lggpu_blas_init_launch_params(
+                &lp, img, 0u, 512u, ka_slots[0], static_cast<uint32_t>(ka_bytes), items, 32u, true);
+            if (lggpu_rt_launch_run(&lp) != 0) return false;
+            finish_row(r, 0u);
+        }
+        return true;
+    }
+
+    lggpu_rt_detail::AsyncRingGuard ring;
+    if (!ring.acquire()) return false;
+    for (int64_t r = 0; r < m; ++r) {
+        const unsigned s = static_cast<unsigned>(r % slots_used);
+        if (r >= static_cast<int64_t>(slots_used)) {
+            if (!ring.wait_slot(s)) return false;
+            finish_row(r - static_cast<int64_t>(slots_used), s);
+        }
+        prep_row(r, s);
+        __sync_synchronize();
+        lggpu_launch_params lp;
+        lggpu_blas_init_launch_params(
+            &lp, img, s, 512u, ka_slots[s], static_cast<uint32_t>(ka_bytes), items, 32u, true);
+        if (!ring.submit_slot(s, &lp)) {
+            lggpu_rt_log(LGGPU_RT_LOG_ERROR, "lggpu-rt: gemv_i8 batch submit failed (row=%lld/%lld n=%lld k=%lld)\n",
+                         static_cast<long long>(r), static_cast<long long>(m),
+                         static_cast<long long>(n), static_cast<long long>(k));
+            return false;
+        }
+    }
+    const int64_t tail = std::min<int64_t>(m, slots_used);
+    for (int64_t r = m - tail; r < m; ++r) {
+        const unsigned s = static_cast<unsigned>(r % slots_used);
+        if (!ring.wait_slot(s)) return false;
+        finish_row(r, s);
+    }
+    return true;
+}
+
+} // namespace
+
+bool lggpu_gemv_i8_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const int8_t* w_nk,
+    const float* scale,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias) {
+    return gemv_i8_batch_impl(m, n, k, w_nk, scale, x, x_stride, y, y_stride, bias, 0, 0);
+}
+
+bool lggpu_gemv_i8(
+    int64_t n,
+    int64_t k,
+    const int8_t* w_nk,
+    const float* scale,
+    const float* x,
+    float* y,
+    const float* bias,
+    uint64_t scale_va,
+    uint64_t y_va) {
+    return gemv_i8_batch_impl(1, n, k, w_nk, scale, x, k, y, n, bias, scale_va, y_va);
 }
 
 } // extern "C"

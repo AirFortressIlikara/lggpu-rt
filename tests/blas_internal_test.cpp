@@ -117,6 +117,32 @@ int main(void) {
     }
     CHECK(cnt_ok, "zero_gemv_counters zeros 32 lanes without touching control words");
 
+    unsetenv("LGGPU_GEMV_BATCH_SLOTS");
+    CHECK(lggpu_blas_gemv_batch_slots(1) == 1u, "batch_slots(m=1) == 1");
+    CHECK(lggpu_blas_gemv_batch_slots(4) == 4u, "batch_slots(m=4) == 4");
+    CHECK(lggpu_blas_gemv_batch_slots(15) == LGGPU_RT_RING_SLOTS, "batch_slots(m=15) == 8");
+    setenv("LGGPU_GEMV_BATCH_SLOTS", "2", 1);
+    CHECK(lggpu_blas_gemv_batch_slots(15) == 2u, "batch_slots env=2");
+    unsetenv("LGGPU_GEMV_BATCH_SLOTS");
+
+    lggpu_rt_detail::AsyncSlotTracker tracker;
+    CHECK(!tracker.is_armed(0), "tracker initially unarmed");
+    CHECK(!tracker.mark_armed(LGGPU_RT_RING_SLOTS), "tracker rejects out-of-range slot");
+    for (unsigned s = 0; s < LGGPU_RT_RING_SLOTS; ++s) {
+        CHECK(tracker.mark_armed(s), "tracker arms slot 0..7");
+    }
+    CHECK(!tracker.mark_armed(0), "tracker rejects already armed slot");
+    tracker.mark_disarmed(1);
+    tracker.mark_disarmed(0);
+    unsigned popped = 99u;
+    CHECK(tracker.pop_oldest_armed(&popped) && popped == 2u, "tracker pops 2 after 0,1 disarmed");
+    CHECK(tracker.mark_armed(0), "tracker allows re-arming 0 after drain");
+    unsigned expected_order[] = {3u, 4u, 5u, 6u, 7u, 0u};
+    for (unsigned exp : expected_order) {
+        CHECK(tracker.pop_oldest_armed(&popped) && popped == exp, "tracker FIFO order across wrap");
+    }
+    CHECK(!tracker.pop_oldest_armed(&popped), "tracker empty after draining all");
+
     if (g_failures != 0) {
         std::fprintf(stderr, "blas_internal_test: %d failures\n", g_failures);
         return 1;
