@@ -2,6 +2,7 @@
 #ifndef LGGPU_RT_BLAS_INTERNAL_H
 #define LGGPU_RT_BLAS_INTERNAL_H
 
+#include "lggpu_blas.h"
 #include "rt_internal.h"
 
 #include <algorithm>
@@ -111,6 +112,115 @@ inline bool lggpu_blas_ensure_bo(
         return false;
     }
     *have = alloc_sz;
+    return true;
+}
+
+inline bool lggpu_blas_gemv_strip_geom(
+    int64_t n,
+    int64_t k,
+    int64_t k_tier,
+    int64_t cl4_threshold,
+    int cap_cl,
+    int64_t* out_ktier,
+    int64_t* out_npad,
+    int* out_cl,
+    int64_t* out_waves) {
+    if (n <= 0 || k <= 0 || k_tier <= 0) return false;
+    int cl = (n >= cl4_threshold) ? 4 : ((n > 1024) ? 2 : 1);
+    if (cl > cap_cl && ((n + 32LL * cap_cl - 1) / (32LL * cap_cl)) <= 2048) {
+        cl = cap_cl;
+    }
+    const int64_t strip_cols = 32LL * cl;
+    const int64_t n_pad = ((n + strip_cols - 1) / strip_cols) * strip_cols;
+    const int64_t waves = n_pad / strip_cols;
+    if (waves <= 0 || waves > 2048) return false;
+    if (out_ktier) *out_ktier = k_tier;
+    if (out_npad) *out_npad = n_pad;
+    if (out_cl) *out_cl = cl;
+    if (out_waves) *out_waves = waves;
+    return true;
+}
+
+inline void lggpu_blas_zero_gemv_counters(void* cnt_cpu) {
+    uint32_t* cnt_u32 = static_cast<uint32_t*>(cnt_cpu);
+    for (int l = 0; l < 32; ++l) {
+        cnt_u32[320 + l * 8] = 0u;
+    }
+}
+
+inline bool lggpu_blas_patch_ab_code(
+    const lggpu_kernel_image* img,
+    unsigned slot,
+    uint64_t a_va,
+    uint64_t b_va) {
+    if (lggpu_rt_kernel_version(img) >= 6u) return true;
+    uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, slot));
+    if (!code) return false;
+    code[2] = static_cast<uint32_t>(a_va);
+    code[4] = static_cast<uint32_t>(a_va >> 32);
+    code[6] = static_cast<uint32_t>(b_va);
+    code[8] = static_cast<uint32_t>(b_va >> 32);
+    return true;
+}
+
+inline void lggpu_blas_init_launch_params(
+    lggpu_launch_params* lp,
+    const lggpu_kernel_image* img,
+    unsigned slot,
+    uint32_t lds,
+    const void* kernarg,
+    uint32_t kernarg_size,
+    uint32_t grid_x,
+    uint32_t wg_x,
+    bool skip_sm_zero) {
+    std::memset(lp, 0, sizeof(*lp));
+    lp->prog_va = lggpu_rt_kernel_prog_va(img, slot);
+    lp->sgpr = lggpu_rt_kernel_sgpr(img);
+    lp->vgpr = lggpu_rt_kernel_vgpr(img);
+    lp->lds = lds;
+    lp->kernarg = kernarg;
+    lp->kernarg_size = kernarg_size;
+    lp->grid[0] = grid_x;
+    lp->grid[1] = 1u;
+    lp->grid[2] = 1u;
+    lp->wg[0] = wg_x;
+    lp->wg[1] = 1u;
+    lp->wg[2] = 1u;
+    lp->skip_sm_zero = skip_sm_zero;
+}
+
+inline bool lggpu_blas_run_gemv_and_finish(
+    const char* op_name,
+    const lggpu_kernel_image* img,
+    const void* ka,
+    size_t ka_bytes,
+    uint32_t items,
+    const void* y_dev_cpu,
+    bool direct_y,
+    float* y,
+    const float* bias,
+    int64_t n,
+    int64_t k) {
+    lggpu_launch_params lp;
+    lggpu_blas_init_launch_params(
+        &lp, img, 0u, 512u, ka, static_cast<uint32_t>(ka_bytes), items, 32u, true);
+    const int rc = lggpu_rt_launch_run(&lp);
+    if (rc != 0) {
+        lggpu_rt_log(
+            LGGPU_RT_LOG_ERROR,
+            "lggpu-rt: %s launch rc=%d (n=%lld k=%lld)\n",
+            op_name,
+            rc,
+            static_cast<long long>(n),
+            static_cast<long long>(k));
+        return false;
+    }
+    if (!direct_y && y && y_dev_cpu) {
+        std::memcpy(y, y_dev_cpu, static_cast<size_t>(n) * 4u);
+    }
+    if (bias && y) {
+        lggpu_add_bias_rows_strided_f32(y, n, bias, 1, n);
+    }
     return true;
 }
 

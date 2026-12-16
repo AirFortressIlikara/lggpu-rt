@@ -51,21 +51,9 @@ int max_gemv_i4_cl() {
 
 bool compute_v13_geom(int64_t n, int64_t k, int64_t* out_ktier, int64_t* out_npad,
                       int* out_cl, int64_t* out_waves) {
-    if (n <= 0 || k <= 0) return false;
-    const int64_t k_tier = pick_v13_tier(k);
-    if (k_tier == 0) return false;
-    int cl = (n > 2048) ? 4 : ((n > 1024) ? 2 : 1);
-    const int cap_cl = max_gemv_i4_cl();
-    if (cl > cap_cl && ((n + 32LL * cap_cl - 1) / (32LL * cap_cl)) <= 2048) cl = cap_cl;
-    const int64_t strip_cols = 32LL * cl;
-    const int64_t n_pad = ((n + strip_cols - 1) / strip_cols) * strip_cols;
-    const int64_t waves = n_pad / strip_cols;
-    if (waves <= 0 || waves > 2048) return false;
-    *out_ktier = k_tier;
-    *out_npad = n_pad;
-    *out_cl = cl;
-    *out_waves = waves;
-    return true;
+    return lggpu_blas_gemv_strip_geom(
+        n, k, pick_v13_tier(k), 2049, max_gemv_i4_cl(),
+        out_ktier, out_npad, out_cl, out_waves);
 }
 
 struct PackEntryI4 {
@@ -224,7 +212,8 @@ bool lggpu_gemv_i4_geometry(int64_t n, int64_t k, int64_t* out_ktier, int64_t* o
 bool lggpu_gemv_i4_preferred(int64_t n, int64_t k) {
     int64_t k_tier = 0, n_pad = 0;
     if (!lggpu_gemv_i4_geometry(n, k, &k_tier, &n_pad)) return false;
-    return (n * k) >= 524288;
+    static const int64_t min_macs = lggpu_blas_gemv_min_macs(524288ll);
+    return (n * k) >= min_macs;
 }
 
 bool lggpu_gemv_i4(
@@ -267,7 +256,7 @@ bool lggpu_gemv_i4(
     uint32_t* cnt_u32 = static_cast<uint32_t*>(g_gemv_i4.cnt->cpu);
     cnt_u32[0] = 0x0f0f0f0fu;
     cnt_u32[1] = 0xf0f0f0f0u;
-    for (int l = 0; l < 32; ++l) cnt_u32[320 + l * 8] = 0u;
+    lggpu_blas_zero_gemv_counters(cnt_u32);
 
     const uint32_t ka_bytes_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     const size_t ka_bytes = static_cast<size_t>(ka_bytes_hdr) + 16u;
@@ -294,34 +283,18 @@ bool lggpu_gemv_i4(
         return false;
     }
 
-    lggpu_launch_params lp{};
-    lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);
-    lp.sgpr = lggpu_rt_kernel_sgpr(img);
-    lp.vgpr = lggpu_rt_kernel_vgpr(img);
-    lp.lds = 512u;
-    lp.kernarg = ka;
-    lp.kernarg_size = static_cast<uint32_t>(ka_bytes);
-    lp.grid[0] = items;
-    lp.grid[1] = 1;
-    lp.grid[2] = 1;
-    lp.wg[0] = 32;
-    lp.wg[1] = 1;
-    lp.wg[2] = 1;
-    lp.skip_sm_zero = true;
-
-    const int rc = lggpu_rt_launch_run(&lp);
-    if (rc != 0) {
-        lggpu_rt_log(LGGPU_RT_LOG_ERROR, "lggpu-rt: gemv_i4 launch rc=%d (n=%lld k=%lld)\n",
-                     rc, (long long)n, (long long)k);
-        return false;
-    }
-    if (!direct_y && y) {
-        std::memcpy(y, g_gemv_i4.y->cpu, static_cast<size_t>(n) * 4u);
-    }
-    if (bias && y) {
-        lggpu_add_bias_rows_strided_f32(y, n, bias, 1, n);
-    }
-    return true;
+    return lggpu_blas_run_gemv_and_finish(
+        "gemv_i4",
+        img,
+        ka,
+        ka_bytes,
+        items,
+        g_gemv_i4.y ? g_gemv_i4.y->cpu : nullptr,
+        direct_y,
+        y,
+        bias,
+        n,
+        k);
 }
 
 } // extern "C"

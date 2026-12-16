@@ -92,6 +92,31 @@ int main(void) {
     CHECK(lggpu_blas_q_split_k_shift(48, 8, 16384u) == 0u, "split_k invalid safely gives 0");
     unsetenv("LGGPU_Q_SPLIT_K");
 
+    int64_t out_ktier = 0, out_npad = 0, out_waves = 0;
+    int out_cl = 0;
+    CHECK(!lggpu_blas_gemv_strip_geom(0, 1024, 1024, 2048, 2, &out_ktier, &out_npad, &out_cl, &out_waves),
+          "strip_geom rejects n=0");
+    CHECK(!lggpu_blas_gemv_strip_geom(256, 1024, 0, 2048, 2, &out_ktier, &out_npad, &out_cl, &out_waves),
+          "strip_geom rejects k_tier=0");
+    CHECK(lggpu_blas_gemv_strip_geom(2048, 1024, 1024, 2048, 4, &out_ktier, &out_npad, &out_cl, &out_waves) &&
+          out_cl == 4 && out_npad == 2048 && out_waves == 16,
+          "strip_geom cl4 at threshold=2048");
+    CHECK(lggpu_blas_gemv_strip_geom(2048, 1024, 1024, 2049, 4, &out_ktier, &out_npad, &out_cl, &out_waves) &&
+          out_cl == 2 && out_npad == 2048 && out_waves == 32,
+          "strip_geom cl2 below threshold=2049");
+    CHECK(lggpu_blas_gemv_strip_geom(4096, 1024, 1024, 2048, 2, &out_ktier, &out_npad, &out_cl, &out_waves) &&
+          out_cl == 2 && out_npad == 4096 && out_waves == 64,
+          "strip_geom respects cap_cl=2 when waves <= 2048");
+
+    uint32_t cnt_buf[600];
+    std::memset(cnt_buf, 0xa5, sizeof(cnt_buf));
+    lggpu_blas_zero_gemv_counters(cnt_buf);
+    bool cnt_ok = (cnt_buf[0] == 0xa5a5a5a5u);
+    for (int l = 0; l < 32; ++l) {
+        if (cnt_buf[320 + l * 8] != 0u) cnt_ok = false;
+    }
+    CHECK(cnt_ok, "zero_gemv_counters zeros 32 lanes without touching control words");
+
     if (g_failures != 0) {
         std::fprintf(stderr, "blas_internal_test: %d failures\n", g_failures);
         return 1;

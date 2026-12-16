@@ -250,10 +250,7 @@ public:
             reinterpret_cast<int32_t*>(wcpu + xsum_off),
             reinterpret_cast<float*>(wcpu + xd_off));
 
-        uint32_t* cnt32 = reinterpret_cast<uint32_t*>(wcpu + cnt_off);
-        for (int l = 0; l < 32; ++l) {
-            cnt32[320 + l * 8] = 0u;
-        }
+        lggpu_blas_zero_gemv_counters(wcpu + cnt_off);
 
         const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
         const uint32_t ka_bytes = ka_hdr + 16u;
@@ -301,20 +298,8 @@ public:
         const uint32_t items = static_cast<uint32_t>(tiles * split_k * 32u);
         lggpu_rt_write_record(ka, ka_hdr - 100u, items, 1u, wg_x);
 
-        lggpu_launch_params lp{};
-        lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);
-        lp.sgpr = lggpu_rt_kernel_sgpr(img);
-        lp.vgpr = lggpu_rt_kernel_vgpr(img);
-        lp.lds = 512u;
-        lp.kernarg = ka;
-        lp.kernarg_size = ka_bytes;
-        lp.grid[0] = items;
-        lp.grid[1] = 1;
-        lp.grid[2] = 1;
-        lp.wg[0] = wg_x;
-        lp.wg[1] = 1;
-        lp.wg[2] = 1;
-        lp.skip_sm_zero = true;
+        lggpu_launch_params lp;
+        lggpu_blas_init_launch_params(&lp, img, 0u, 512u, ka, ka_bytes, items, wg_x, true);
 
         const int rc = lggpu_rt_launch_run(&lp);
         if (rc != 0) {

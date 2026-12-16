@@ -127,29 +127,11 @@ bool launch_fgemm32_tile(
         return false;
     }
 
-    if (lggpu_rt_kernel_version(img) < 6) {
-        uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, 0));
-        if (!code) return false;
-        code[2] = static_cast<uint32_t>(g_f32.a->va);
-        code[4] = static_cast<uint32_t>(g_f32.a->va >> 32);
-        code[6] = static_cast<uint32_t>(g_f32.b->va);
-        code[8] = static_cast<uint32_t>(g_f32.b->va >> 32);
-    }
+    if (!lggpu_blas_patch_ab_code(img, 0u, g_f32.a->va, g_f32.b->va)) return false;
 
-    lggpu_launch_params lp{};
-    lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);
-    lp.sgpr = lggpu_rt_kernel_sgpr(img);
-    lp.vgpr = lggpu_rt_kernel_vgpr(img);
-    lp.lds = 16384u;
-    lp.skip_sm_zero = true;
-    lp.kernarg = ka.data();
-    lp.kernarg_size = static_cast<uint32_t>(ka.size());
-    lp.grid[0] = 32u * blocks;
-    lp.grid[1] = 1;
-    lp.grid[2] = 1;
-    lp.wg[0] = 32;
-    lp.wg[1] = 1;
-    lp.wg[2] = 1;
+    lggpu_launch_params lp;
+    lggpu_blas_init_launch_params(
+        &lp, img, 0u, 16384u, ka.data(), static_cast<uint32_t>(ka.size()), 32u * blocks, 32u, true);
 
     if (lggpu_rt_launch_run(&lp) != 0) return false;
 

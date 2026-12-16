@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#include "blas_internal.h"
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.hpp"
 #include "rt_internal.h"
@@ -562,29 +563,11 @@ bool lggpu_gemm_i8_raw(
         return false;
     }
 
-    if (lggpu_rt_kernel_version(img) < 6) {
-        uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, 0));
-        if (!code) return false;
-        code[2] = static_cast<uint32_t>(g_g32.a[0]->va);
-        code[4] = static_cast<uint32_t>(g_g32.a[0]->va >> 32);
-        code[6] = static_cast<uint32_t>(g_g32.b[0]->va);
-        code[8] = static_cast<uint32_t>(g_g32.b[0]->va >> 32);
-    }
+    if (!lggpu_blas_patch_ab_code(img, 0u, g_g32.a[0]->va, g_g32.b[0]->va)) return false;
 
-    lggpu_launch_params lp{};
-    lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);
-    lp.sgpr = lggpu_rt_kernel_sgpr(img);
-    lp.vgpr = lggpu_rt_kernel_vgpr(img);
-    lp.lds = 16384u;
-    lp.skip_sm_zero = true;
-    lp.kernarg = ka.data();
-    lp.kernarg_size = static_cast<uint32_t>(ka.size());
-    lp.grid[0] = geom.grid;
-    lp.grid[1] = 1;
-    lp.grid[2] = 1;
-    lp.wg[0] = 32;
-    lp.wg[1] = 1;
-    lp.wg[2] = 1;
+    lggpu_launch_params lp;
+    lggpu_blas_init_launch_params(
+        &lp, img, 0u, 16384u, ka.data(), static_cast<uint32_t>(ka.size()), geom.grid, 32u, true);
 
     if (lggpu_rt_launch_run(&lp) != 0) return false;
     std::memcpy(c_mn, g_g32.c[0]->cpu, c_bytes);
@@ -818,29 +801,14 @@ bool lggpu_gemm_w8a8(
                 return false;
             }
 
-            if (lggpu_rt_kernel_version(img) < 6) {
-                uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, static_cast<unsigned>(cur)));
-                if (!code) return false;
-                code[2] = static_cast<uint32_t>(g_g32.a[cur]->va);
-                code[4] = static_cast<uint32_t>(g_g32.a[cur]->va >> 32);
-                code[6] = static_cast<uint32_t>(b_bo->va);
-                code[8] = static_cast<uint32_t>(b_bo->va >> 32);
+            if (!lggpu_blas_patch_ab_code(img, static_cast<unsigned>(cur), g_g32.a[cur]->va, b_bo->va)) {
+                return false;
             }
 
-            lggpu_launch_params lp{};
-            lp.prog_va = lggpu_rt_kernel_prog_va(img, static_cast<unsigned>(cur));
-            lp.sgpr = lggpu_rt_kernel_sgpr(img);
-            lp.vgpr = lggpu_rt_kernel_vgpr(img);
-            lp.lds = 16384u;
-            lp.skip_sm_zero = true;
-            lp.kernarg = ka_ptr;
-            lp.kernarg_size = static_cast<uint32_t>(ka_sz);
-            lp.grid[0] = geom.grid;
-            lp.grid[1] = 1;
-            lp.grid[2] = 1;
-            lp.wg[0] = 32;
-            lp.wg[1] = 1;
-            lp.wg[2] = 1;
+            lggpu_launch_params lp;
+            lggpu_blas_init_launch_params(
+                &lp, img, static_cast<unsigned>(cur), 16384u,
+                ka_ptr, static_cast<uint32_t>(ka_sz), geom.grid, 32u, true);
 
             lggpu_rt_set_slot(static_cast<unsigned>(cur));
             if (lggpu_rt_launch_submit(&lp) != 0) return false;
@@ -1006,29 +974,14 @@ bool lggpu_gemm_w4a8(
                 return false;
             }
 
-            if (lggpu_rt_kernel_version(img) < 6) {
-                uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, static_cast<unsigned>(cur)));
-                if (!code) return false;
-                code[2] = static_cast<uint32_t>(g_g32.a[cur]->va);
-                code[4] = static_cast<uint32_t>(g_g32.a[cur]->va >> 32);
-                code[6] = static_cast<uint32_t>(b_bo->va);
-                code[8] = static_cast<uint32_t>(b_bo->va >> 32);
+            if (!lggpu_blas_patch_ab_code(img, static_cast<unsigned>(cur), g_g32.a[cur]->va, b_bo->va)) {
+                return false;
             }
 
-            lggpu_launch_params lp{};
-            lp.prog_va = lggpu_rt_kernel_prog_va(img, static_cast<unsigned>(cur));
-            lp.sgpr = lggpu_rt_kernel_sgpr(img);
-            lp.vgpr = lggpu_rt_kernel_vgpr(img);
-            lp.lds = 16384u;
-            lp.skip_sm_zero = true;
-            lp.kernarg = ka_ptr;
-            lp.kernarg_size = static_cast<uint32_t>(ka_sz);
-            lp.grid[0] = geom.grid;
-            lp.grid[1] = 1;
-            lp.grid[2] = 1;
-            lp.wg[0] = 32;
-            lp.wg[1] = 1;
-            lp.wg[2] = 1;
+            lggpu_launch_params lp;
+            lggpu_blas_init_launch_params(
+                &lp, img, static_cast<unsigned>(cur), 16384u,
+                ka_ptr, static_cast<uint32_t>(ka_sz), geom.grid, 32u, true);
 
             lggpu_rt_set_slot(static_cast<unsigned>(cur));
             if (lggpu_rt_launch_submit(&lp) != 0) return false;
