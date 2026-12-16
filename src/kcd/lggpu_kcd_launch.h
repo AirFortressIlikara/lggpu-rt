@@ -10,6 +10,7 @@ extern "C" {
 #endif
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #define LGGPU_KCD_KARG_VA 0x700010000ull
 #define LGGPU_KCD_KI_COPY_OFF 0x800u
 #define LGGPU_KCD_KI_SCRATCH_OFF 0x1000u
@@ -196,6 +197,36 @@ int lggpu_kcd_launch_completion(
     uint64_t* before,
     int64_t* armed_ns,
     uint64_t* seq);
+
+/* Initialize a KCD launch spec with zeroed optional fields and 1-D grid/wg
+ * geometry (grid={grid_x,1,1}, wg={wg_x,1,1}). */
+static inline void lggpu_kcd_launch_spec_init(
+    struct lggpu_kcd_launch_spec* spec,
+    int drm_fd,
+    uint64_t prog_va,
+    uint32_t sgpr,
+    uint32_t vgpr,
+    uint32_t lds,
+    const void* kernarg,
+    uint32_t kernarg_size,
+    uint32_t grid_x,
+    uint32_t wg_x) {
+  if (!spec) return;
+  memset(spec, 0, sizeof(*spec));
+  spec->drm_fd = drm_fd;
+  spec->prog_va = prog_va;
+  spec->sgpr = sgpr;
+  spec->vgpr = vgpr;
+  spec->lds = lds;
+  spec->kernarg = kernarg;
+  spec->kernarg_size = kernarg_size;
+  spec->grid[0] = grid_x;
+  spec->grid[1] = 1u;
+  spec->grid[2] = 1u;
+  spec->wg[0] = wg_x;
+  spec->wg[1] = 1u;
+  spec->wg[2] = 1u;
+}
 #ifdef __cplusplus
 }
 #endif

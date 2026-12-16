@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.hpp"
+#include "lggpu_rt_host.h"
 #include "rt_internal.h"
 
 #include <algorithm>
@@ -32,19 +33,9 @@ void ensure_w_ver_hook() {
     });
 }
 
-std::mutex g_ver_mu;
-std::unordered_map<const void*, uint32_t> g_w_ver;
-
 size_t pack_cap_bytes() {
-    static const size_t cached = []() -> size_t {
-        const char* s = std::getenv("LGGPU_PACK_CAP_MB");
-        if (s && *s) {
-            char* end = nullptr;
-            long mb = std::strtol(s, &end, 10);
-            if (end && *end == '\0' && mb >= 16) return static_cast<size_t>(mb) << 20;
-        }
-        return 1536ull << 20;
-    }();
+    static const size_t cached = lggpu_rt_env_mb_bytes(
+        "LGGPU_PACK_CAP_MB", 10, 16, 16384, 1536ull << 20);
     return cached;
 }
 
@@ -278,15 +269,7 @@ void invalidate_gemv_i8_cb(const void* cpu_lo, size_t size, void*) {
 }
 
 void invalidate_w_ver_cb(const void* cpu_lo, size_t size, void*) {
-    if (!cpu_lo || size == 0) return;
-    const uintptr_t lo = reinterpret_cast<uintptr_t>(cpu_lo);
-    const uintptr_t hi = lo + static_cast<uintptr_t>(size);
-    std::lock_guard<std::mutex> lk(g_ver_mu);
-    for (auto it = g_w_ver.begin(); it != g_w_ver.end();) {
-        const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
-        if (p >= lo && p < hi) it = g_w_ver.erase(it);
-        else ++it;
-    }
+    lggpu_rt_cache_forget_versions_range(cpu_lo, size);
 }
 
 size_t trim_gemv_i8_cb(size_t target_bytes, void*) {
@@ -330,26 +313,14 @@ void lggpu_blas_invalidate_range(const void* cpu_lo, size_t size) {
 void lggpu_blas_note_weight_version(const void* ptr, uint32_t ver) {
     if (!ptr) return;
     ensure_w_ver_hook();
-    bool changed = false;
-    {
-        std::lock_guard<std::mutex> lk(g_ver_mu);
-        auto it = g_w_ver.find(ptr);
-        if (it == g_w_ver.end()) {
-            g_w_ver.emplace(ptr, ver);
-            return;
-        }
-        if (it->second != ver) {
-            it->second = ver;
-            changed = true;
-        }
-    }
-    if (changed) {
+    if (lggpu_rt_cache_note_version(ptr, ver) > 0) {
         lggpu_blas_invalidate_range(ptr, 1);
     }
 }
 
 void lggpu_blas_forget_weight(const void* ptr) {
     if (!ptr) return;
+    lggpu_rt_cache_forget_version(ptr);
     lggpu_blas_invalidate_range(ptr, 1);
 }
 
@@ -360,8 +331,7 @@ void lggpu_blas_clear_caches(void) {
     lggpu_internal_clear_gemv_q4k();
     lggpu_internal_clear_gemv_q6k();
     lggpu_internal_clear_gemm_i8();
-    std::lock_guard<std::mutex> lk(g_ver_mu);
-    g_w_ver.clear();
+    lggpu_rt_cache_clear_versions();
 }
 
 bool lggpu_gemv_i8_geometry(int64_t n, int64_t k, int64_t* out_ktier, int64_t* out_npad) {

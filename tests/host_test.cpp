@@ -147,6 +147,25 @@ int main(void) {
               std::strcmp(lc.msg, "hello 42\n") == 0,
           "log callback captures formatted message");
 
+    char mod_dir[512]{};
+    CHECK(lggpu_rt_host_module_dir(
+              reinterpret_cast<const void*>(&lggpu_rt_host_module_dir),
+              mod_dir,
+              sizeof(mod_dir)) &&
+              mod_dir[0] != '\0',
+          "module_dir resolves self directory");
+    CHECK(lggpu_rt_host_module_dir(
+              reinterpret_cast<const void*>(&setenv),
+              mod_dir,
+              sizeof(mod_dir)) &&
+              mod_dir[0] == '/',
+          "module_dir resolves libc DSO directory");
+    CHECK(!lggpu_rt_host_module_dir(nullptr, mod_dir, sizeof(mod_dir)), "module_dir null symbol rejected");
+    CHECK(!lggpu_rt_host_module_dir(reinterpret_cast<const void*>(&lggpu_rt_host_module_dir), mod_dir, 1),
+          "module_dir 1-byte buffer rejected");
+    CHECK(!lggpu_rt_host_module_dir(reinterpret_cast<const void*>(&setenv), mod_dir, 2),
+          "module_dir tiny buffer rejected");
+
     if (g_failures != 0) {
         std::fprintf(stderr, "host_test: %d failure(s)\n", g_failures);
         return 1;

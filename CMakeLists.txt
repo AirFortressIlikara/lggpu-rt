@@ -82,7 +82,7 @@ target_include_directories(lggpu_rt
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/kcd
 )
-target_link_libraries(lggpu_rt PUBLIC Threads::Threads m)
+target_link_libraries(lggpu_rt PUBLIC Threads::Threads m ${CMAKE_DL_LIBS})
 
 add_library(lggpu_blas STATIC ${LGGPU_BLAS_SOURCES})
 target_include_directories(lggpu_blas
@@ -107,7 +107,7 @@ if(LGGPU_RT_BUILD_SHARED)
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/src/kcd
     )
-    target_link_libraries(lggpu_rt_shared PUBLIC Threads::Threads m)
+    target_link_libraries(lggpu_rt_shared PUBLIC Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_library(lggpu_blas_shared SHARED ${LGGPU_BLAS_SOURCES})
     set_target_properties(lggpu_blas_shared PROPERTIES OUTPUT_NAME lggpu_blas)
@@ -129,15 +129,15 @@ if(LGGPU_RT_BUILD_TESTS)
 
     add_executable(lggpu_pool_test tests/va_pool_test.cpp src/va_pool.cpp src/rt_pool.cpp src/rt_host.cpp)
     target_include_directories(lggpu_pool_test PRIVATE include src)
-    target_link_libraries(lggpu_pool_test PRIVATE Threads::Threads m)
+    target_link_libraries(lggpu_pool_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_executable(lggpu_kernel_test tests/kernel_registry_test.cpp src/kernel_registry.cpp src/rt_host.cpp src/rt_image.cpp)
     target_include_directories(lggpu_kernel_test PRIVATE include src)
-    target_link_libraries(lggpu_kernel_test PRIVATE Threads::Threads m)
+    target_link_libraries(lggpu_kernel_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_executable(lggpu_image_test tests/image_test.cpp src/rt_image.cpp src/rt_host.cpp)
     target_include_directories(lggpu_image_test PRIVATE include)
-    target_link_libraries(lggpu_image_test PRIVATE Threads::Threads m)
+    target_link_libraries(lggpu_image_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_executable(lggpu_kcd_env_test
         tests/kcd_env_test.c
@@ -156,7 +156,7 @@ if(LGGPU_RT_BUILD_TESTS)
 
     add_executable(lggpu_host_test tests/host_test.cpp src/rt_host.cpp)
     target_include_directories(lggpu_host_test PRIVATE include)
-    target_link_libraries(lggpu_host_test PRIVATE Threads::Threads m)
+    target_link_libraries(lggpu_host_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_executable(lggpu_cache_test tests/cache_test.cpp src/rt_cache.cpp)
     target_include_directories(lggpu_cache_test PRIVATE include)

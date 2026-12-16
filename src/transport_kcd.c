@@ -70,21 +70,14 @@ static int tr_kcd_free_bo(const lggpu_bo* bo) {
 }
 
 static void fill_spec(struct lggpu_kcd_launch_spec* s, const lggpu_launch_params* p) {
-    memset(s, 0, sizeof(*s));
-    s->drm_fd = g_kcd_drm_fd;
-    s->prog_va = p->prog_va;
-    s->sgpr = p->sgpr;
-    s->vgpr = p->vgpr;
-    s->lds = p->lds;
+    lggpu_kcd_launch_spec_init(
+        s, g_kcd_drm_fd, p->prog_va, p->sgpr, p->vgpr, p->lds,
+        p->kernarg, p->kernarg_size, p->grid[0], p->wg[0]);
     s->priv = p->priv_bytes;
-    s->grid[0] = p->grid[0];
     s->grid[1] = p->grid[1];
     s->grid[2] = p->grid[2];
-    s->wg[0] = p->wg[0];
     s->wg[1] = p->wg[1];
     s->wg[2] = p->wg[2];
-    s->kernarg = p->kernarg;
-    s->kernarg_size = p->kernarg_size;
     s->skip_sm_zero = p->skip_sm_zero ? 1u : 0u;
 }
 

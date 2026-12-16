@@ -150,6 +150,14 @@ LGGPU_RT_HOST_API double lggpu_rt_env_double(
     double max_val,
     double default_val);
 
+/* Resolve the parent directory of the DSO/executable defining `symbol` via
+ * dladdr.  Returns true and writes a NUL-terminated path into `out` when
+ * successful and shorter than `out_cap`. */
+LGGPU_RT_HOST_API bool lggpu_rt_host_module_dir(
+    const void* symbol,
+    char* out,
+    size_t out_cap);
+
 typedef enum lggpu_rt_log_level {
     LGGPU_RT_LOG_INFO = 0,
     LGGPU_RT_LOG_WARN = 1,

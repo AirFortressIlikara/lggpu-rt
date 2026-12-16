@@ -144,6 +144,33 @@ int main(void) {
         return 1;
     }
 
+    // Weight-version registry tests
+    int buf[4]{};
+    if (lggpu_rt_cache_note_version(&buf[0], 1u) != 0 ||
+        lggpu_rt_cache_note_version(&buf[0], 1u) != 0 ||
+        lggpu_rt_cache_note_version(&buf[0], 2u) != 1 ||
+        lggpu_rt_cache_note_version(&buf[0], 2u) != 0) {
+        std::fprintf(stderr, "FAIL: note_version transition mismatch\n");
+        return 1;
+    }
+    lggpu_rt_cache_note_version(&buf[2], 7u);
+    lggpu_rt_cache_forget_versions_range(&buf[0], sizeof(int) * 2);
+    if (lggpu_rt_cache_note_version(&buf[0], 2u) != 0 ||
+        lggpu_rt_cache_note_version(&buf[2], 8u) != 1) {
+        std::fprintf(stderr, "FAIL: forget_versions_range mismatch\n");
+        return 1;
+    }
+    lggpu_rt_cache_forget_version(&buf[2]);
+    if (lggpu_rt_cache_note_version(&buf[2], 8u) != 0) {
+        std::fprintf(stderr, "FAIL: forget_version mismatch\n");
+        return 1;
+    }
+    lggpu_rt_cache_clear_versions();
+    if (lggpu_rt_cache_note_version(&buf[0], 99u) != 0) {
+        std::fprintf(stderr, "FAIL: clear_versions mismatch\n");
+        return 1;
+    }
+
     std::printf("cache_test: PASS\n");
     return 0;
 }

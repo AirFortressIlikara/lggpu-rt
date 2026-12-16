@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "lggpu_rt_host.h"
+
+#include <dlfcn.h>
 
 #include <cerrno>
 #include <climits>
@@ -299,6 +304,19 @@ double lggpu_rt_env_double(
     return lggpu_rt_parse_double(lggpu_rt_env_str(name), min_val, max_val, &out)
         ? out
         : default_val;
+}
+
+bool lggpu_rt_host_module_dir(const void* symbol, char* out, size_t out_cap) {
+    if (!symbol || !out || out_cap == 0) return false;
+    Dl_info info{};
+    if (dladdr(symbol, &info) == 0 || !info.dli_fname) return false;
+    const char* slash = std::strrchr(info.dli_fname, '/');
+    if (!slash) return false;
+    const size_t len = static_cast<size_t>(slash - info.dli_fname);
+    if (len == 0 || len >= out_cap) return false;
+    std::memcpy(out, info.dli_fname, len);
+    out[len] = '\0';
+    return true;
 }
 
 void lggpu_rt_set_log_fn(lggpu_rt_log_fn fn, void* user_data) {
