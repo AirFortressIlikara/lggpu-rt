@@ -438,6 +438,45 @@ int lggpu_kcd_launch_prepare(int drm_fd) {
   return 0;
 }
 
+int lggpu_kcd_launch_open_node(
+    const char* preferred_node,
+    int try_kfd_fallback,
+    int* out_errno) {
+  const char* primary = (preferred_node && preferred_node[0])
+      ? preferred_node
+      : "/dev/dri/renderD128";
+  const char* paths[2] = {primary, NULL};
+  int count = 1;
+  if (try_kfd_fallback && strcmp(primary, "/dev/kfd") != 0) {
+    paths[count++] = "/dev/kfd";
+  }
+
+  int last_err = ENOENT;
+  for (int i = 0; i < count; ++i) {
+    errno = 0;
+    const int fd = open(paths[i], O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+      last_err = errno ? errno : ENOENT;
+      continue;
+    }
+    errno = 0;
+    const int prep = lggpu_kcd_launch_prepare(fd);
+    if (prep != 0) {
+      /* Deliberately leaked, not closed: loonggpu_vm_fini can take an
+       * unkillable/infinite wait on live close() when the VM teardown wedges,
+       * whereas process-exit close takes a bounded wait. */
+      last_err = (prep < 0) ? -prep : (errno ? errno : ENODEV);
+      if (out_errno) *out_errno = last_err;
+      return -1;
+    }
+    if (out_errno) *out_errno = 0;
+    return fd;
+  }
+
+  if (out_errno) *out_errno = last_err;
+  return -1;
+}
+
 struct lggpu_kcd_device* lggpu_kcd_launch_device(void) {
   return g_vm_ready ? &g_dev : NULL;
 }

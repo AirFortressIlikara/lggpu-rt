@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "rt_internal.h"
 #include "lggpu_blas.h"
+#include "lggpu_rt_cache.h"
 
 #include <atomic>
 #include <cerrno>
@@ -48,8 +49,9 @@ int g_drm_fd = -1;
 const lggpu_transport_ops* g_tr = &g_lggpu_transport_kcd;
 std::string g_last_err;
 
-std::mutex g_hook_mu;
-std::vector<std::pair<lggpu_bo_free_hook, void*>> g_free_hooks;
+int rt_sync_default_callback(void) {
+    return lggpu_rt_sync();
+}
 
 bool rt_ready(void) {
     return g_init_state.load(std::memory_order_acquire) == RT_INIT_READY;
@@ -92,6 +94,10 @@ int lggpu_rt_init(void) {
     }
 
     lggpu_pool_init(g_tr, g_drm_fd);
+    /* Make the runtime's transport sync the default stream sync.  A callback
+     * installed before init (torch installs one that also drains its deferred
+     * elementwise work) is left alone. */
+    lggpu_rt_sync_install_default(rt_sync_default_callback);
     g_init_rc = 0;
     g_init_state.store(RT_INIT_READY, std::memory_order_release);
     return 0;
@@ -144,6 +150,23 @@ lggpu_bo* lggpu_rt_alloc_gtt(size_t bytes, bool zero_init) {
     return lggpu_pool_alloc_gtt(bytes, zero_init);
 }
 
+/* Fixed-VA GTT BO for the output-BO pool.  This deliberately bypasses the
+ * runtime's GTT arena: the output pool owns its own caller-provided VA window
+ * and its own reuse list. */
+int lggpu_rt_alloc_gtt_at(uint64_t va, size_t bytes, lggpu_bo* out_bo) {
+    if (!out_bo || bytes == 0) return -EINVAL;
+    const int rc = lggpu_rt_init();
+    if (rc != 0) return rc;
+    std::memset(out_bo, 0, sizeof(*out_bo));
+    return g_tr->alloc_gtt(va, bytes, out_bo);
+}
+
+int lggpu_rt_free_gtt_direct(lggpu_bo* bo) {
+    if (!bo) return -EINVAL;
+    if (!rt_ready()) return -ENODEV;
+    return g_tr->free_bo(bo);
+}
+
 lggpu_bo* lggpu_rt_alloc_vram(size_t bytes) {
     if (lggpu_rt_init() != 0) return nullptr;
     return lggpu_vram_alloc(bytes);
@@ -162,21 +185,29 @@ lggpu_bo* lggpu_rt_alloc_preferred(size_t bytes, bool prefer_vram, bool zero_ini
 }
 
 void lggpu_rt_register_free_hook(lggpu_bo_free_hook hook, void* user_data) {
-    if (!hook) return;
-    std::lock_guard<std::mutex> lk(g_hook_mu);
-    g_free_hooks.push_back({hook, user_data});
+    lggpu_rt_cache_register(hook, user_data);
 }
 
 void lggpu_notify_bo_free(const void* cpu_lo, size_t size) {
-    std::vector<std::pair<lggpu_bo_free_hook, void*>> hooks;
-    {
-        std::lock_guard<std::mutex> lk(g_hook_mu);
-        hooks = g_free_hooks;
-    }
-    for (const auto& h : hooks) {
-        h.first(cpu_lo, size, h.second);
-    }
-    lggpu_blas_invalidate_range(cpu_lo, size);
+    lggpu_rt_cache_notify(cpu_lo, size);
+}
+
+lggpu_bo* lggpu_rt_alloc_preferred_with_relief(
+    size_t bytes,
+    bool prefer_vram,
+    lggpu_rt_cache_trim_fn exclude_trim,
+    void* exclude_user_data) {
+    if (lggpu_bo* bo = lggpu_rt_alloc_preferred(bytes, prefer_vram, false)) return bo;
+    lggpu_rt_cache_trim(bytes, exclude_trim, exclude_user_data);
+    lggpu_rt_release_free_list();
+    return lggpu_rt_alloc_preferred(bytes, prefer_vram, false);
+}
+
+lggpu_bo* lggpu_rt_alloc_gtt_with_relief(
+    size_t bytes,
+    lggpu_rt_cache_trim_fn exclude_trim,
+    void* exclude_user_data) {
+    return lggpu_rt_alloc_preferred_with_relief(bytes, false, exclude_trim, exclude_user_data);
 }
 
 void lggpu_rt_free_internal(lggpu_bo* bo) {

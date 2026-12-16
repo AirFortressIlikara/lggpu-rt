@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_kcd_launch.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -92,6 +93,12 @@ int main(void) {
     rc |= run_case("unset", false, NULL, false);
     rc |= run_case("presence=1", true, "1", true);
     rc |= run_case("presence=0", true, "0", true);
+    int open_err = 0;
+    if (lggpu_kcd_launch_open_node("/nonexistent_lggpu_kcd_node_test", 0, &open_err) != -1 ||
+        open_err != ENOENT) {
+        fprintf(stderr, "FAIL: open_node missing node expected -1/ENOENT, got err=%d\n", open_err);
+        rc |= 1;
+    }
     printf("kcd_env_test: %s\n", rc == 0 ? "PASS" : "FAIL");
     return rc;
 }

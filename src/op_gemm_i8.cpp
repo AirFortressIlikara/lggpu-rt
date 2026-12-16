@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_blas.h"
+#include "lggpu_rt_cache.hpp"
 #include "rt_internal.h"
 
 #include <algorithm>
@@ -13,16 +14,18 @@
 
 #include <lsxintrin.h>
 
-void lggpu_internal_invalidate_gemv_i8(uintptr_t lo, uintptr_t hi);
-void lggpu_internal_invalidate_gemv_i4(uintptr_t lo, uintptr_t hi);
-void lggpu_internal_invalidate_gemm_i8(uintptr_t lo, uintptr_t hi);
-size_t lggpu_internal_trim_gemv_i8(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_i4(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_q4k(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_q6k(size_t target_bytes);
-size_t lggpu_internal_trim_gemm_i8(size_t target_bytes);
-
 namespace {
+
+void invalidate_gemm_i8_cb(const void* cpu_lo, size_t size, void*);
+size_t trim_gemm_i8_cb(size_t target_bytes, void*);
+
+std::once_flag g_gemm_i8_hooks_once;
+void ensure_gemm_i8_hooks() {
+    std::call_once(g_gemm_i8_hooks_once, [] {
+        lggpu_rt_cache_register(&invalidate_gemm_i8_cb, nullptr);
+        lggpu_rt_cache_register_trim(&trim_gemm_i8_cb, nullptr);
+    });
+}
 
 /* The multi-call async GEMM paths use set_slot/submit/wait, so they must hold
  * the runtime launch lock across the whole sequence.  The lock is declared
@@ -43,39 +46,19 @@ private:
 };
 
 size_t b_cache_cap_bytes() {
-    static const size_t cached = []() -> size_t {
-        const char* s = std::getenv("LGGPU_BCACHE_MB");
-        if (s && *s) {
-            char* end = nullptr;
-            long mb = std::strtol(s, &end, 10);
-            if (end && *end == '\0' && mb >= 16) return static_cast<size_t>(mb) << 20;
-        }
-        return 1408ull << 20;
-    }();
+    static const size_t cached =
+        lggpu_rt_env_mb_bytes("LGGPU_BCACHE_MB", 10, 16, 1ll << 20, 1408ull << 20);
     return cached;
 }
 
 float outlier_guard_ratio() {
-    static const float cached = []() -> float {
-        const char* s = std::getenv("LGGPU_OUTLIER_RATIO");
-        if (s && *s) {
-            char* end = nullptr;
-            float v = std::strtof(s, &end);
-            if (end && *end == '\0' && v >= 8.0f) return v;
-        }
-        return 128.0f;
-    }();
+    static const float cached = static_cast<float>(
+        lggpu_rt_env_double("LGGPU_OUTLIER_RATIO", 8.0, 1e12, 128.0));
     return cached;
 }
 
 lggpu_bo* alloc_gtt_with_relief(size_t bytes) {
-    if (lggpu_bo* bo = lggpu_rt_alloc_gtt(bytes, false)) return bo;
-    lggpu_internal_trim_gemv_i8(bytes);
-    lggpu_internal_trim_gemv_i4(bytes);
-    lggpu_internal_trim_gemv_q4k(bytes);
-    lggpu_internal_trim_gemv_q6k(bytes);
-    lggpu_rt_release_free_list();
-    return lggpu_rt_alloc_gtt(bytes, false);
+    return lggpu_rt_alloc_gtt_with_relief(bytes, &trim_gemm_i8_cb, nullptr);
 }
 
 struct SpikeEntry {
@@ -127,12 +110,8 @@ void apply_sparse_col_repairs(
 }
 
 bool f32_epi_enabled() {
-    static const int cached = []() -> int {
-        const char* s = std::getenv("LGGPU_F32_EPI");
-        if (s && *s) return (s[0] != '0') ? 1 : 0;
-        return 1;
-    }();
-    return cached != 0;
+    static const bool cached = lggpu_rt_env_on_unless_zero("LGGPU_F32_EPI", true);
+    return cached;
 }
 
 int pick_gemm32_kb(int64_t kc) {
@@ -250,6 +229,7 @@ lggpu_bo* get_cached_b_i8(
     int64_t k_off,
     int64_t kc,
     int kb_stride) {
+    ensure_gemm_i8_hooks();
     for (BTileI8Entry& e : g_g32.b_i8_cache) {
         if (e.w_nk == w_nk && e.n_off == n_off && e.nc_real == nc_real &&
             e.nc_pad == nc_pad && e.k_src == k_src && e.k_off == k_off &&
@@ -260,29 +240,23 @@ lggpu_bo* get_cached_b_i8(
     }
     const size_t want = static_cast<size_t>(nc_pad / 32) * static_cast<size_t>(kb_stride) * 128u * 4u;
     const size_t cap = b_cache_cap_bytes();
-    if (!g_g32.b_i8_cache.empty() && g_g32.b_i8_bytes + want > cap) {
-        lggpu_rt_sync();
-    }
-    while (!g_g32.b_i8_cache.empty() && g_g32.b_i8_bytes + want > cap) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_g32.b_i8_cache.size(); ++i) {
-            if (g_g32.b_i8_cache[i].stamp < g_g32.b_i8_cache[lru].stamp) lru = i;
-        }
-        g_g32.b_i8_bytes -= g_g32.b_i8_cache[lru].bytes;
-        lggpu_rt_free_internal(g_g32.b_i8_cache[lru].bo);
-        g_g32.b_i8_cache.erase(g_g32.b_i8_cache.begin() + static_cast<long>(lru));
-    }
+    auto drop_i8 = [](BTileI8Entry& e) { lggpu_rt_free_internal(e.bo); };
+    lggpu::rt::cache::evict_lru_to_fit(
+        g_g32.b_i8_cache, g_g32.b_i8_bytes, cap, want,
+        [](const BTileI8Entry& e) { return e.stamp; },
+        [](const BTileI8Entry& e) { return e.bytes; },
+        drop_i8,
+        []() { lggpu_rt_sync(); });
     lggpu_bo* bo = alloc_gtt_with_relief(want);
-    if (!bo) {
-        if (!g_g32.b_i8_cache.empty()) lggpu_rt_sync();
+    if (!bo && !g_g32.b_i8_cache.empty()) {
+        lggpu_rt_sync();
         while (!bo && !g_g32.b_i8_cache.empty()) {
-            size_t lru = 0;
-            for (size_t i = 1; i < g_g32.b_i8_cache.size(); ++i) {
-                if (g_g32.b_i8_cache[i].stamp < g_g32.b_i8_cache[lru].stamp) lru = i;
-            }
-            g_g32.b_i8_bytes -= g_g32.b_i8_cache[lru].bytes;
-            lggpu_rt_free_internal(g_g32.b_i8_cache[lru].bo);
-            g_g32.b_i8_cache.erase(g_g32.b_i8_cache.begin() + static_cast<long>(lru));
+            lggpu::rt::cache::trim_lru(
+                g_g32.b_i8_cache, g_g32.b_i8_bytes, 1u,
+                [](const BTileI8Entry& e) { return e.stamp; },
+                [](const BTileI8Entry& e) { return e.bytes; },
+                drop_i8,
+                []() {});
             bo = alloc_gtt_with_relief(want);
         }
     }
@@ -306,6 +280,7 @@ const BTileQ4Entry* get_cached_b_q4(
     int64_t k_off,
     int64_t kc,
     int kb_stride) {
+    ensure_gemm_i8_hooks();
     for (BTileQ4Entry& e : g_g32.b_q4_cache) {
         if (e.w_q4 == w_q4 && e.w_scales == w_scales && e.group_size == group_size &&
             e.n_off == n_off && e.nc_real == nc_real && e.nc_pad == nc_pad &&
@@ -316,29 +291,23 @@ const BTileQ4Entry* get_cached_b_q4(
     }
     const size_t want = static_cast<size_t>(nc_pad / 32) * static_cast<size_t>(kb_stride) * 128u * 4u;
     const size_t cap = b_cache_cap_bytes();
-    if (!g_g32.b_q4_cache.empty() && g_g32.b_q4_bytes + want > cap) {
-        lggpu_rt_sync();
-    }
-    while (!g_g32.b_q4_cache.empty() && g_g32.b_q4_bytes + want > cap) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_g32.b_q4_cache.size(); ++i) {
-            if (g_g32.b_q4_cache[i].stamp < g_g32.b_q4_cache[lru].stamp) lru = i;
-        }
-        g_g32.b_q4_bytes -= g_g32.b_q4_cache[lru].bytes;
-        lggpu_rt_free_internal(g_g32.b_q4_cache[lru].bo);
-        g_g32.b_q4_cache.erase(g_g32.b_q4_cache.begin() + static_cast<long>(lru));
-    }
+    auto drop_q4 = [](BTileQ4Entry& e) { lggpu_rt_free_internal(e.bo); };
+    lggpu::rt::cache::evict_lru_to_fit(
+        g_g32.b_q4_cache, g_g32.b_q4_bytes, cap, want,
+        [](const BTileQ4Entry& e) { return e.stamp; },
+        [](const BTileQ4Entry& e) { return e.bytes; },
+        drop_q4,
+        []() { lggpu_rt_sync(); });
     lggpu_bo* bo = alloc_gtt_with_relief(want);
-    if (!bo) {
-        if (!g_g32.b_q4_cache.empty()) lggpu_rt_sync();
+    if (!bo && !g_g32.b_q4_cache.empty()) {
+        lggpu_rt_sync();
         while (!bo && !g_g32.b_q4_cache.empty()) {
-            size_t lru = 0;
-            for (size_t i = 1; i < g_g32.b_q4_cache.size(); ++i) {
-                if (g_g32.b_q4_cache[i].stamp < g_g32.b_q4_cache[lru].stamp) lru = i;
-            }
-            g_g32.b_q4_bytes -= g_g32.b_q4_cache[lru].bytes;
-            lggpu_rt_free_internal(g_g32.b_q4_cache[lru].bo);
-            g_g32.b_q4_cache.erase(g_g32.b_q4_cache.begin() + static_cast<long>(lru));
+            lggpu::rt::cache::trim_lru(
+                g_g32.b_q4_cache, g_g32.b_q4_bytes, 1u,
+                [](const BTileQ4Entry& e) { return e.stamp; },
+                [](const BTileQ4Entry& e) { return e.bytes; },
+                drop_q4,
+                []() {});
             bo = alloc_gtt_with_relief(want);
         }
     }
@@ -469,70 +438,62 @@ struct SlotDrainGuard {
     }
 };
 
-} // namespace
-
-void lggpu_internal_invalidate_gemm_i8(uintptr_t lo, uintptr_t hi) {
+void invalidate_gemm_i8_cb(const void* cpu_lo, size_t size, void*) {
+    if (!cpu_lo || size == 0) return;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(cpu_lo);
+    const uintptr_t hi = lo + static_cast<uintptr_t>(size);
     std::lock_guard<std::mutex> lk(g_g32.mu);
-    for (size_t i = 0; i < g_g32.b_i8_cache.size();) {
-        uintptr_t p = reinterpret_cast<uintptr_t>(g_g32.b_i8_cache[i].w_nk);
-        if (p >= lo && p < hi) {
-            g_g32.b_i8_bytes -= g_g32.b_i8_cache[i].bytes;
-            lggpu_rt_free_internal(g_g32.b_i8_cache[i].bo);
-            g_g32.b_i8_cache.erase(g_g32.b_i8_cache.begin() + static_cast<long>(i));
-        } else {
-            ++i;
-        }
-    }
-    for (size_t i = 0; i < g_g32.b_q4_cache.size();) {
-        uintptr_t wp = reinterpret_cast<uintptr_t>(g_g32.b_q4_cache[i].w_q4);
-        uintptr_t sp = reinterpret_cast<uintptr_t>(g_g32.b_q4_cache[i].w_scales);
-        if ((wp >= lo && wp < hi) || (sp >= lo && sp < hi)) {
-            g_g32.b_q4_bytes -= g_g32.b_q4_cache[i].bytes;
-            lggpu_rt_free_internal(g_g32.b_q4_cache[i].bo);
-            g_g32.b_q4_cache.erase(g_g32.b_q4_cache.begin() + static_cast<long>(i));
-        } else {
-            ++i;
-        }
-    }
+    lggpu::rt::cache::invalidate_entries(
+        g_g32.b_i8_cache, g_g32.b_i8_bytes,
+        [](const BTileI8Entry& e) { return e.bytes; },
+        [lo, hi](const BTileI8Entry& e) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(e.w_nk);
+            return p >= lo && p < hi;
+        },
+        [](BTileI8Entry& e) { lggpu_rt_free_internal(e.bo); });
+    lggpu::rt::cache::invalidate_entries(
+        g_g32.b_q4_cache, g_g32.b_q4_bytes,
+        [](const BTileQ4Entry& e) { return e.bytes; },
+        [lo, hi](const BTileQ4Entry& e) {
+            const uintptr_t wp = reinterpret_cast<uintptr_t>(e.w_q4);
+            const uintptr_t sp = reinterpret_cast<uintptr_t>(e.w_scales);
+            return (wp >= lo && wp < hi) || (sp >= lo && sp < hi);
+        },
+        [](BTileQ4Entry& e) { lggpu_rt_free_internal(e.bo); });
 }
 
-void lggpu_internal_clear_gemm_i8(void) {
-    std::lock_guard<std::mutex> lk(g_g32.mu);
-    for (BTileI8Entry& e : g_g32.b_i8_cache) lggpu_rt_free_internal(e.bo);
-    g_g32.b_i8_cache.clear();
-    g_g32.b_i8_bytes = 0;
-    for (BTileQ4Entry& e : g_g32.b_q4_cache) lggpu_rt_free_internal(e.bo);
-    g_g32.b_q4_cache.clear();
-    g_g32.b_q4_bytes = 0;
-}
-
-size_t lggpu_internal_trim_gemm_i8(size_t target_bytes) {
+size_t trim_gemm_i8_cb(size_t target_bytes, void*) {
     std::unique_lock<std::mutex> lk(g_g32.mu, std::try_to_lock);
     if (!lk.owns_lock()) return 0;
     if (g_g32.b_i8_cache.empty() && g_g32.b_q4_cache.empty()) return 0;
     lggpu_rt_sync();
-    size_t freed = 0;
-    while (!g_g32.b_i8_cache.empty() && freed < target_bytes) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_g32.b_i8_cache.size(); ++i) {
-            if (g_g32.b_i8_cache[i].stamp < g_g32.b_i8_cache[lru].stamp) lru = i;
-        }
-        freed += g_g32.b_i8_cache[lru].bytes;
-        g_g32.b_i8_bytes -= g_g32.b_i8_cache[lru].bytes;
-        lggpu_rt_free_internal(g_g32.b_i8_cache[lru].bo);
-        g_g32.b_i8_cache.erase(g_g32.b_i8_cache.begin() + static_cast<long>(lru));
-    }
-    while (!g_g32.b_q4_cache.empty() && freed < target_bytes) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_g32.b_q4_cache.size(); ++i) {
-            if (g_g32.b_q4_cache[i].stamp < g_g32.b_q4_cache[lru].stamp) lru = i;
-        }
-        freed += g_g32.b_q4_cache[lru].bytes;
-        g_g32.b_q4_bytes -= g_g32.b_q4_cache[lru].bytes;
-        lggpu_rt_free_internal(g_g32.b_q4_cache[lru].bo);
-        g_g32.b_q4_cache.erase(g_g32.b_q4_cache.begin() + static_cast<long>(lru));
+    size_t freed = lggpu::rt::cache::trim_lru(
+        g_g32.b_i8_cache, g_g32.b_i8_bytes, target_bytes,
+        [](const BTileI8Entry& e) { return e.stamp; },
+        [](const BTileI8Entry& e) { return e.bytes; },
+        [](BTileI8Entry& e) { lggpu_rt_free_internal(e.bo); },
+        []() {});
+    if (freed < target_bytes) {
+        freed += lggpu::rt::cache::trim_lru(
+            g_g32.b_q4_cache, g_g32.b_q4_bytes, target_bytes - freed,
+            [](const BTileQ4Entry& e) { return e.stamp; },
+            [](const BTileQ4Entry& e) { return e.bytes; },
+            [](BTileQ4Entry& e) { lggpu_rt_free_internal(e.bo); },
+            []() {});
     }
     return freed;
+}
+
+} // namespace
+
+void lggpu_internal_clear_gemm_i8(void) {
+    std::lock_guard<std::mutex> lk(g_g32.mu);
+    lggpu::rt::cache::clear_entries(
+        g_g32.b_i8_cache, g_g32.b_i8_bytes,
+        [](BTileI8Entry& e) { lggpu_rt_free_internal(e.bo); });
+    lggpu::rt::cache::clear_entries(
+        g_g32.b_q4_cache, g_g32.b_q4_bytes,
+        [](BTileQ4Entry& e) { lggpu_rt_free_internal(e.bo); });
 }
 
 extern "C" {
@@ -595,18 +556,11 @@ bool lggpu_gemm_i8_raw(
         static_cast<uint64_t>(geom.gmagic),
         static_cast<uint64_t>(geom.gshift),
         static_cast<uint64_t>(geom.rows_real)};
-    const uint32_t arg_cnt = std::min<uint32_t>(lggpu_rt_kernel_arg_count(img), 8u);
-    for (uint32_t i = 0; i < arg_cnt; ++i) {
-        lggpu_kernel_arg_desc ad{};
-        if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka.size()) return false;
-        if (ad.kind == 1) {
-            std::memcpy(ka.data() + ad.off, &ptrs[i], 8);
-        } else {
-            uint32_t v = static_cast<uint32_t>(ptrs[i]);
-            std::memcpy(ka.data() + ad.off, &v, ad.size);
-        }
+    const uint32_t items = geom.items;
+    if (!lggpu_rt_kernel_build_kernarg(
+            img, ptrs, 8u, ka.data(), ka.size(), items, geom.groups, 32u)) {
+        return false;
     }
-    lggpu_rt_write_record(ka.data(), ka_hdr - 100u, geom.items, geom.groups, 32u);
 
     if (lggpu_rt_kernel_version(img) < 6) {
         uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, 0));
@@ -859,18 +813,10 @@ bool lggpu_gemm_w8a8(
                 epi_a_va,
                 epi_w_va,
                 epi_b_va};
-            const uint32_t arg_cnt = std::min<uint32_t>(lggpu_rt_kernel_arg_count(img), 11u);
-            for (uint32_t i = 0; i < arg_cnt; ++i) {
-                lggpu_kernel_arg_desc ad{};
-                if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka_sz) return false;
-                if (ad.kind == 1) {
-                    std::memcpy(ka_ptr + ad.off, &ptrs[i], 8);
-                } else {
-                    uint32_t v = static_cast<uint32_t>(ptrs[i]);
-                    std::memcpy(ka_ptr + ad.off, &v, ad.size);
-                }
+            if (!lggpu_rt_kernel_build_kernarg(
+                    img, ptrs, 11u, ka_ptr, ka_sz, geom.items, geom.groups, 32u)) {
+                return false;
             }
-            lggpu_rt_write_record(ka_ptr, ka_hdr - 100u, geom.items, geom.groups, 32u);
 
             if (lggpu_rt_kernel_version(img) < 6) {
                 uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, static_cast<unsigned>(cur)));
@@ -1055,18 +1001,10 @@ bool lggpu_gemm_w4a8(
                 epi_a_va,
                 epi_w_va,
                 epi_b_va};
-            const uint32_t arg_cnt = std::min<uint32_t>(lggpu_rt_kernel_arg_count(img), 11u);
-            for (uint32_t i = 0; i < arg_cnt; ++i) {
-                lggpu_kernel_arg_desc ad{};
-                if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka_sz) return false;
-                if (ad.kind == 1) {
-                    std::memcpy(ka_ptr + ad.off, &ptrs[i], 8);
-                } else {
-                    uint32_t v = static_cast<uint32_t>(ptrs[i]);
-                    std::memcpy(ka_ptr + ad.off, &v, ad.size);
-                }
+            if (!lggpu_rt_kernel_build_kernarg(
+                    img, ptrs, 11u, ka_ptr, ka_sz, geom.items, geom.groups, 32u)) {
+                return false;
             }
-            lggpu_rt_write_record(ka_ptr, ka_hdr - 100u, geom.items, geom.groups, 32u);
 
             if (lggpu_rt_kernel_version(img) < 6) {
                 uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, static_cast<unsigned>(cur)));

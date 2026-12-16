@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "lggpu_blas.h"
-#include "rt_internal.h"
+#include "lggpu_rt_pack.h"
 
 #include <lsxintrin.h>
 #include <algorithm>
@@ -676,6 +675,587 @@ void lggpu_prepare_gemv_i4_x(
         std::memset(x_dev + k, 0, static_cast<size_t>(k_tier - k) * 4u);
     }
     for (int64_t grp = groups_real; grp < groups_tier; ++grp) x_sums[grp] = 0.0f;
+}
+
+void lggpu_dequant_tp_i8_f32(
+    const int8_t* __restrict__ w,
+    const float* __restrict__ scale,
+    float* __restrict__ b_dst,
+    int64_t k_src,
+    int64_t k_off,
+    int64_t kc,
+    int64_t n_off,
+    int64_t nc) {
+    constexpr int64_t kBlk = 32;
+    const int64_t n_tiles = (nc + kBlk - 1) / kBlk;
+    const int64_t k_tiles = (kc + kBlk - 1) / kBlk;
+    const int64_t total_tiles = n_tiles * k_tiles;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (total_tiles >= 8)
+#endif
+    for (int64_t t = 0; t < total_tiles; ++t) {
+        const int64_t nt = t / k_tiles;
+        const int64_t kt = t % k_tiles;
+        const int64_t c0 = nt * kBlk;
+        const int64_t k0 = kt * kBlk;
+        const int64_t c1 = std::min(c0 + kBlk, nc);
+        const int64_t k1 = std::min(k0 + kBlk, kc);
+        for (int64_t c = c0; c < c1; ++c) {
+            const int8_t* wr = w + (n_off + c) * k_src + k_off;
+            const float sc = scale[n_off + c];
+            for (int64_t ki = k0; ki < k1; ++ki) {
+                b_dst[ki * nc + c] = static_cast<float>(wr[ki]) * sc;
+            }
+        }
+    }
+}
+
+void lggpu_dequant_tp_i4_f32(
+    const uint8_t* __restrict__ w_packed,
+    const float* __restrict__ scales,
+    float* __restrict__ b_dst,
+    int64_t k_src,
+    int64_t group_size,
+    int64_t k_off,
+    int64_t kc,
+    int64_t n_off,
+    int64_t nc) {
+    const int64_t k_bytes = k_src / 2;
+    const int64_t n_groups = k_src / group_size;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (nc >= 64)
+#endif
+    for (int64_t c = 0; c < nc; ++c) {
+        const uint8_t* wr = w_packed + (n_off + c) * k_bytes;
+        const float* sr = scales + (n_off + c) * n_groups;
+        for (int64_t ki = 0; ki < kc; ki += 2) {
+            const int64_t kg = k_off + ki;
+            const float sc = sr[kg / group_size];
+            const uint8_t b = wr[kg / 2];
+            const int8_t q0 = static_cast<int8_t>(static_cast<uint8_t>(b << 4)) >> 4;
+            const int8_t q1 = static_cast<int8_t>(b) >> 4;
+            b_dst[ki * nc + c] = static_cast<float>(q0) * sc;
+            if (ki + 1 < kc) {
+                b_dst[(ki + 1) * nc + c] = static_cast<float>(q1) * sc;
+            }
+        }
+    }
+}
+
+void lggpu_w4_column_f32(
+    const uint8_t* __restrict__ w_packed,
+    const float* __restrict__ scales,
+    int64_t n,
+    int64_t k_src,
+    int64_t group_size,
+    int64_t k_col,
+    float* __restrict__ out) {
+    const int64_t k_bytes = k_src / 2;
+    const int64_t n_groups = k_src / group_size;
+    const int64_t g = k_col / group_size;
+    const bool high = (k_col & 1) != 0;
+    const size_t byte_off = static_cast<size_t>(k_col / 2);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 1024)
+#endif
+    for (int64_t r = 0; r < n; ++r) {
+        const uint8_t b = w_packed[static_cast<size_t>(r) * k_bytes + byte_off];
+        const int q = high ? (b >> 4) : (b & 0x0f);
+        const int sv = (q > 7) ? (q - 16) : q;
+        out[r] = static_cast<float>(sv) * scales[static_cast<size_t>(r) * n_groups + g];
+    }
+}
+
+void lggpu_dequant_c_i32_f32_acc(
+    const int32_t* __restrict__ c_dev,
+    int64_t c_stride,
+    const float* __restrict__ a_scale,
+    const float* __restrict__ w_scale,
+    float* __restrict__ out,
+    int64_t m,
+    int64_t n_total,
+    int64_t n_off,
+    int64_t nc,
+    int accumulate) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 8)
+#endif
+    for (int64_t r = 0; r < m; ++r) {
+        const int32_t* cr = c_dev + r * c_stride;
+        float* yr = out + r * n_total + n_off;
+        const float as = a_scale[r];
+        if (accumulate) {
+            for (int64_t c = 0; c < nc; ++c) {
+                yr[c] += static_cast<float>(cr[c]) * as * w_scale[c];
+            }
+        } else {
+            for (int64_t c = 0; c < nc; ++c) {
+                yr[c] = static_cast<float>(cr[c]) * as * w_scale[c];
+            }
+        }
+    }
+}
+
+void lggpu_col_to_nchw_bias_f32(
+    const float* __restrict__ gemm_out,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int64_t oc,
+    int64_t ohw,
+    int64_t row_start,
+    int64_t row_count) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (oc >= 16 && row_count >= 16)
+#endif
+    for (int64_t c = 0; c < oc; ++c) {
+        const float b = (bias != nullptr) ? bias[c] : 0.0f;
+        for (int64_t r = 0; r < row_count; ++r) {
+            const int64_t gidx = row_start + r;
+            const int64_t n = gidx / ohw;
+            const int64_t sp = gidx % ohw;
+            out[(n * oc + c) * ohw + sp] = gemm_out[r * oc + c] + b;
+        }
+    }
+}
+
+void lggpu_pack_b_kn_i4_to_i8(
+    const uint8_t* __restrict__ w_packed,
+    const float* __restrict__ scales,
+    int64_t group_size,
+    int64_t col_off,
+    int64_t nc_real,
+    int64_t nc_pad,
+    int64_t k_src,
+    int64_t row_off,
+    int64_t kc,
+    int kb_stride,
+    int32_t* __restrict__ packed,
+    float* __restrict__ w_chunk_scale) {
+    const int kb_count = static_cast<int>((kc + 15) / 16);
+    const int tc_end = static_cast<int>(nc_pad / 32);
+    const int64_t k_bytes = k_src / 2;
+    const int64_t n_groups = k_src / group_size;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (tc_end >= 4)
+#endif
+    for (int tc = 0; tc < tc_end; ++tc) {
+        const int col_base_local = tc * 32;
+        const int64_t col_base = col_off + col_base_local;
+        const int64_t g = col_base / group_size;
+        float s_max = 0.0f;
+        if (col_base_local < nc_real) {
+            for (int64_t rr = 0; rr < kc; ++rr) {
+                const float sv = std::fabs(scales[(row_off + rr) * n_groups + g]);
+                if (sv > s_max) s_max = sv;
+            }
+        }
+        const float w_sc = (s_max > 1e-12f) ? (8.0f * s_max / 127.0f) : 1e-12f;
+        const float inv_w_sc = (s_max > 1e-12f) ? (1.0f / w_sc) : 0.0f;
+        const int col_lim = std::min<int>(32, static_cast<int>(nc_real) - col_base_local);
+        for (int cl = 0; cl < col_lim; ++cl) {
+            w_chunk_scale[col_base_local + cl] = w_sc;
+        }
+
+        uint8_t tile[16][32];
+        const int64_t byte_off = col_base / 2;
+        for (int kb = 0; kb < kb_count; ++kb) {
+            for (int rr = 0; rr < 16; ++rr) {
+                const int64_t r_rel = static_cast<int64_t>(kb) * 16 + rr;
+                if (r_rel < kc && col_lim > 0) {
+                    const float mult = scales[(row_off + r_rel) * n_groups + g] * inv_w_sc;
+                    uint8_t lut[16];
+                    for (int u = 0; u < 16; ++u) {
+                        const int q = (u < 8) ? u : (u - 16);
+                        int v = static_cast<int>(std::lrintf(static_cast<float>(q) * mult));
+                        if (v > 127) v = 127;
+                        else if (v < -127) v = -127;
+                        lut[u] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                    const uint8_t* wr = w_packed + (row_off + r_rel) * k_bytes + byte_off;
+                    if (col_lim == 32) {
+                        uint64_t w0, w1;
+                        std::memcpy(&w0, wr, 8);
+                        std::memcpy(&w1, wr + 8, 8);
+                        for (int k8 = 0; k8 < 8; ++k8) {
+                            const uint8_t b0 = static_cast<uint8_t>((w0 >> (k8 * 8)) & 0xffu);
+                            tile[rr][k8 * 2] = lut[b0 & 0x0fu];
+                            tile[rr][k8 * 2 + 1] = lut[b0 >> 4];
+                            const uint8_t b1 = static_cast<uint8_t>((w1 >> (k8 * 8)) & 0xffu);
+                            tile[rr][16 + k8 * 2] = lut[b1 & 0x0fu];
+                            tile[rr][16 + k8 * 2 + 1] = lut[b1 >> 4];
+                        }
+                    } else {
+                        for (int cc = 0; cc < 32; ++cc) {
+                            if (cc < col_lim) {
+                                const uint8_t b = wr[cc >> 1];
+                                const int u = (cc & 1) ? (b >> 4) : (b & 0x0fu);
+                                tile[rr][cc] = lut[u];
+                            } else {
+                                tile[rr][cc] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    std::memset(tile[rr], 0, 32);
+                }
+            }
+            int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int rr0 = 4 * (lane & 3);
+                const int cc0 = 4 * (lane >> 2);
+                for (int j = 0; j < 4; ++j) {
+                    const int cc = cc0 + j;
+                    const uint32_t word = static_cast<uint32_t>(tile[rr0][cc]) |
+                        (static_cast<uint32_t>(tile[rr0 + 1][cc]) << 8) |
+                        (static_cast<uint32_t>(tile[rr0 + 2][cc]) << 16) |
+                        (static_cast<uint32_t>(tile[rr0 + 3][cc]) << 24);
+                    out[lane * 4 + j] = static_cast<int32_t>(word);
+                }
+            }
+        }
+        if (kb_count < kb_stride) {
+            int32_t* tail = packed + (static_cast<size_t>(tc) * kb_stride + kb_count) * 128;
+            std::memset(tail, 0, static_cast<size_t>(kb_stride - kb_count) * 128 * sizeof(int32_t));
+        }
+    }
+}
+
+void lggpu_pack_b_kn_i8(
+    const int8_t* __restrict__ w_i8,
+    int64_t col_off,
+    int64_t nc_real,
+    int64_t nc_pad,
+    int64_t k_src,
+    int64_t row_off,
+    int64_t kc,
+    int kb_stride,
+    int32_t* __restrict__ packed) {
+    const int kb_count = static_cast<int>((kc + 15) / 16);
+    const int tc_end = static_cast<int>(nc_pad / 32);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (tc_end >= 4)
+#endif
+    for (int tc = 0; tc < tc_end; ++tc) {
+        const int col_base_local = tc * 32;
+        const int64_t col_base = col_off + col_base_local;
+        const int col_lim = std::min<int>(32, static_cast<int>(nc_real) - col_base_local);
+        uint8_t tile[16][32];
+        for (int kb = 0; kb < kb_count; ++kb) {
+            for (int rr = 0; rr < 16; ++rr) {
+                const int64_t r_rel = static_cast<int64_t>(kb) * 16 + rr;
+                if (r_rel < kc && col_lim > 0) {
+                    const uint8_t* wr = reinterpret_cast<const uint8_t*>(
+                        w_i8 + (row_off + r_rel) * k_src + col_base);
+                    if (col_lim == 32) {
+                        std::memcpy(tile[rr], wr, 32);
+                    } else {
+                        std::memcpy(tile[rr], wr, static_cast<size_t>(col_lim));
+                        std::memset(tile[rr] + col_lim, 0, static_cast<size_t>(32 - col_lim));
+                    }
+                } else {
+                    std::memset(tile[rr], 0, 32);
+                }
+            }
+            int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int rr0 = 4 * (lane & 3);
+                const int cc0 = 4 * (lane >> 2);
+                for (int j = 0; j < 4; ++j) {
+                    const int cc = cc0 + j;
+                    const uint32_t word = static_cast<uint32_t>(tile[rr0][cc]) |
+                        (static_cast<uint32_t>(tile[rr0 + 1][cc]) << 8) |
+                        (static_cast<uint32_t>(tile[rr0 + 2][cc]) << 16) |
+                        (static_cast<uint32_t>(tile[rr0 + 3][cc]) << 24);
+                    out[lane * 4 + j] = static_cast<int32_t>(word);
+                }
+            }
+        }
+        if (kb_count < kb_stride) {
+            int32_t* tail = packed + (static_cast<size_t>(tc) * kb_stride + kb_count) * 128;
+            std::memset(tail, 0, static_cast<size_t>(kb_stride - kb_count) * 128 * sizeof(int32_t));
+        }
+    }
+}
+
+void lggpu_quant_rowwise_scaled_slice_f32_i8(
+    const float* __restrict__ dy,
+    const float* __restrict__ w_scale,
+    int8_t* __restrict__ q_out,
+    float* __restrict__ a_scale,
+    int64_t m,
+    int64_t n_src,
+    int64_t n_off,
+    int64_t nc) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m >= 8)
+#endif
+    for (int64_t r = 0; r < m; ++r) {
+        const float* xr = dy + r * n_src + n_off;
+        const float* ws = w_scale + n_off;
+        int8_t* qr = q_out + r * nc;
+        float amax = 0.0f;
+        for (int64_t j = 0; j < nc; ++j) {
+            const float v = std::fabs(xr[j] * ws[j]);
+            if (v > amax) amax = v;
+        }
+        const float sc = (amax > 1e-8f ? amax : 1e-8f) / 127.0f;
+        const float inv = 1.0f / sc;
+        a_scale[r] = sc;
+        for (int64_t j = 0; j < nc; ++j) {
+            int v = static_cast<int>(std::lrintf((xr[j] * ws[j]) * inv));
+            if (v > 127) v = 127;
+            else if (v < -127) v = -127;
+            qr[j] = static_cast<int8_t>(v);
+        }
+    }
+}
+
+void lggpu_im2col_quant_2d_dil_i8(
+    const float* __restrict__ in,
+    int8_t* __restrict__ q_out,
+    float* __restrict__ a_scale,
+    int64_t ic,
+    int64_t H,
+    int64_t W,
+    int64_t kh,
+    int64_t kw,
+    int64_t sh,
+    int64_t sw,
+    int64_t ph,
+    int64_t pw,
+    int64_t dh,
+    int64_t dw,
+    int64_t oh,
+    int64_t ow,
+    int64_t row_start,
+    int64_t row_count) {
+    const int64_t k_total = ic * kh * kw;
+    const int64_t hw = H * W;
+    const int64_t ohw = oh * ow;
+    const int64_t khw = kh * kw;
+    if (kh == 1 && kw == 1 && sh == 1 && sw == 1 && ph == 0 && pw == 0 && dh == 1 && dw == 1) {
+#ifdef _OPENMP
+#pragma omp parallel if (row_count >= 16)
+#endif
+        {
+            std::vector<float> row_buf(static_cast<size_t>(k_total));
+            float* rb = row_buf.data();
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int64_t r = 0; r < row_count; ++r) {
+                const int64_t gidx = row_start + r;
+                const int64_t n = gidx / ohw;
+                const int64_t sp = gidx % ohw;
+                const float* in_n = in + n * ic * hw + sp;
+                for (int64_t c = 0; c < ic; ++c) rb[c] = in_n[c * hw];
+                a_scale[r] = lsx_quant_row_f32_i8(rb, q_out + r * k_total, k_total);
+            }
+        }
+        return;
+    }
+#ifdef _OPENMP
+#pragma omp parallel if (row_count >= 16)
+#endif
+    {
+        std::vector<float> row_buf(static_cast<size_t>(k_total));
+        float* rb = row_buf.data();
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t r = 0; r < row_count; ++r) {
+            const int64_t gidx = row_start + r;
+            const int64_t n = gidx / ohw;
+            const int64_t sp = gidx % ohw;
+            const int64_t oy = sp / ow;
+            const int64_t ox = sp % ow;
+            const int64_t iy0 = oy * sh - ph;
+            const int64_t ix0 = ox * sw - pw;
+            const int64_t max_iy = iy0 + (kh - 1) * dh;
+            const int64_t max_ix = ix0 + (kw - 1) * dw;
+            const float* in_n = in + n * ic * hw;
+            if (dh == 1 && dw == 1 && iy0 >= 0 && iy0 + kh <= H && ix0 >= 0 && ix0 + kw <= W) {
+                if (kw == 3) {
+                    for (int64_t c = 0; c < ic; ++c) {
+                        const float* inc = in_n + c * hw;
+                        float* dc = rb + c * khw;
+                        for (int64_t fy = 0; fy < kh; ++fy) {
+                            const float* src_row = inc + (iy0 + fy) * W + ix0;
+                            dc[fy * 3 + 0] = src_row[0];
+                            dc[fy * 3 + 1] = src_row[1];
+                            dc[fy * 3 + 2] = src_row[2];
+                        }
+                    }
+                } else {
+                    for (int64_t c = 0; c < ic; ++c) {
+                        const float* inc = in_n + c * hw;
+                        float* dc = rb + c * khw;
+                        for (int64_t fy = 0; fy < kh; ++fy) {
+                            std::memcpy(dc + fy * kw, inc + (iy0 + fy) * W + ix0,
+                                        static_cast<size_t>(kw) * sizeof(float));
+                        }
+                    }
+                }
+            } else if (iy0 >= 0 && max_iy < H && ix0 >= 0 && max_ix < W) {
+                for (int64_t c = 0; c < ic; ++c) {
+                    const float* inc = in_n + c * hw;
+                    float* dc = rb + c * khw;
+                    for (int64_t fy = 0; fy < kh; ++fy) {
+                        const float* src_row = inc + (iy0 + fy * dh) * W + ix0;
+                        for (int64_t fx = 0; fx < kw; ++fx) dc[fy * kw + fx] = src_row[fx * dw];
+                    }
+                }
+            } else {
+                for (int64_t c = 0; c < ic; ++c) {
+                    const float* inc = in_n + c * hw;
+                    float* dc = rb + c * khw;
+                    for (int64_t fy = 0; fy < kh; ++fy) {
+                        const int64_t iy = iy0 + fy * dh;
+                        if (iy < 0 || iy >= H) {
+                            std::memset(dc + fy * kw, 0, static_cast<size_t>(kw) * sizeof(float));
+                        } else {
+                            const float* src_row = inc + iy * W;
+                            for (int64_t fx = 0; fx < kw; ++fx) {
+                                const int64_t ix = ix0 + fx * dw;
+                                dc[fy * kw + fx] = (ix >= 0 && ix < W) ? src_row[ix] : 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
+            a_scale[r] = lsx_quant_row_f32_i8(rb, q_out + r * k_total, k_total);
+        }
+    }
+}
+
+void lggpu_dequant_c_i32_to_nchw_bias_f32(
+    const int32_t* __restrict__ acc,
+    const int32_t* __restrict__ c_dev,
+    int64_t c_stride,
+    const float* __restrict__ a_scale,
+    const float* __restrict__ w_scale,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int64_t oc,
+    int64_t ohw,
+    int64_t row_start,
+    int64_t row_count,
+    int add_acc) {
+    constexpr int64_t kRBlk = 64;
+    constexpr int64_t kCBlk = 16;
+    const int64_t r_tiles = (row_count + kRBlk - 1) / kRBlk;
+#ifdef _OPENMP
+#pragma omp parallel if (row_count * oc >= 4096)
+#endif
+    {
+        float tile_buf[kCBlk * kRBlk];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t rt = 0; rt < r_tiles; ++rt) {
+            const int64_t r0 = rt * kRBlk;
+            const int64_t rlen = std::min(kRBlk, row_count - r0);
+            const int64_t g0 = row_start + r0;
+            const bool single_n = ((g0 / ohw) == ((g0 + rlen - 1) / ohw));
+            const int64_t n0 = g0 / ohw;
+            const int64_t sp0 = g0 % ohw;
+            for (int64_t c0 = 0; c0 < oc; c0 += kCBlk) {
+                const int64_t clen = std::min(kCBlk, oc - c0);
+                for (int64_t rr = 0; rr < rlen; ++rr) {
+                    const int64_t r = r0 + rr;
+                    const float as = a_scale[r];
+                    const int32_t* cr = c_dev + r * c_stride + c0;
+                    if (add_acc && acc != nullptr) {
+                        const int32_t* ar = acc + r * oc + c0;
+                        for (int64_t cc = 0; cc < clen; ++cc) {
+                            const float b = (bias != nullptr) ? bias[c0 + cc] : 0.0f;
+                            tile_buf[cc * kRBlk + rr] =
+                                static_cast<float>(ar[cc] + cr[cc]) * as * w_scale[c0 + cc] + b;
+                        }
+                    } else {
+                        for (int64_t cc = 0; cc < clen; ++cc) {
+                            const float b = (bias != nullptr) ? bias[c0 + cc] : 0.0f;
+                            tile_buf[cc * kRBlk + rr] =
+                                static_cast<float>(cr[cc]) * as * w_scale[c0 + cc] + b;
+                        }
+                    }
+                }
+                if (single_n) {
+                    for (int64_t cc = 0; cc < clen; ++cc) {
+                        std::memcpy(out + (n0 * oc + c0 + cc) * ohw + sp0,
+                                    tile_buf + cc * kRBlk,
+                                    static_cast<size_t>(rlen) * sizeof(float));
+                    }
+                } else {
+                    for (int64_t cc = 0; cc < clen; ++cc) {
+                        const float* src = tile_buf + cc * kRBlk;
+                        for (int64_t rr = 0; rr < rlen; ++rr) {
+                            const int64_t gidx = g0 + rr;
+                            const int64_t nn = gidx / ohw;
+                            const int64_t sp = gidx % ohw;
+                            out[(nn * oc + c0 + cc) * ohw + sp] = src[rr];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void lggpu_f32_to_nchw_f32(
+    const float* __restrict__ src,
+    float* __restrict__ out,
+    int64_t c_stride,
+    int64_t oc,
+    int64_t ohw,
+    int64_t row_start,
+    int64_t row_count) {
+    constexpr int64_t kRBlk = 64;
+    constexpr int64_t kCBlk = 16;
+    const int64_t r_tiles = (row_count + kRBlk - 1) / kRBlk;
+#ifdef _OPENMP
+#pragma omp parallel if (row_count * oc >= 4096)
+#endif
+    {
+        float tile_buf[kCBlk * kRBlk];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t rt = 0; rt < r_tiles; ++rt) {
+            const int64_t r0 = rt * kRBlk;
+            const int64_t rlen = std::min(kRBlk, row_count - r0);
+            const int64_t g0 = row_start + r0;
+            const bool single_n = ((g0 / ohw) == ((g0 + rlen - 1) / ohw));
+            const int64_t n0 = g0 / ohw;
+            const int64_t sp0 = g0 % ohw;
+            for (int64_t c0 = 0; c0 < oc; c0 += kCBlk) {
+                const int64_t clen = std::min(kCBlk, oc - c0);
+                for (int64_t rr = 0; rr < rlen; ++rr) {
+                    const float* sr = src + (r0 + rr) * c_stride + c0;
+                    for (int64_t cc = 0; cc < clen; ++cc) {
+                        tile_buf[cc * kRBlk + rr] = sr[cc];
+                    }
+                }
+                if (single_n) {
+                    for (int64_t cc = 0; cc < clen; ++cc) {
+                        std::memcpy(out + (n0 * oc + c0 + cc) * ohw + sp0,
+                                    tile_buf + cc * kRBlk,
+                                    static_cast<size_t>(rlen) * sizeof(float));
+                    }
+                } else {
+                    for (int64_t cc = 0; cc < clen; ++cc) {
+                        const float* sb = tile_buf + cc * kRBlk;
+                        for (int64_t rr = 0; rr < rlen; ++rr) {
+                            const int64_t gidx = g0 + rr;
+                            const int64_t nn = gidx / ohw;
+                            const int64_t sp = gidx % ohw;
+                            out[(nn * oc + c0 + cc) * ohw + sp] = sb[rr];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // extern "C"

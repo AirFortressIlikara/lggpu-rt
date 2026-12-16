@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_blas.h"
+#include "lggpu_rt_cache.hpp"
 #include "rt_internal.h"
 
 #include <cstdio>
@@ -9,34 +10,26 @@
 #include <unordered_map>
 #include <vector>
 
-size_t lggpu_internal_trim_gemm_i8(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_i8(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_i4(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_q4k(size_t target_bytes);
-size_t lggpu_internal_trim_gemv_q6k(size_t target_bytes);
-
 namespace {
 
+void invalidate_gemv_i4_cb(const void* cpu_lo, size_t size, void*);
+size_t trim_gemv_i4_cb(size_t target_bytes, void*);
+
+std::once_flag g_gemv_i4_hooks_once;
+void ensure_gemv_i4_hooks() {
+    std::call_once(g_gemv_i4_hooks_once, [] {
+        lggpu_rt_cache_register(&invalidate_gemv_i4_cb, nullptr);
+        lggpu_rt_cache_register_trim(&trim_gemv_i4_cb, nullptr);
+    });
+}
+
 lggpu_bo* alloc_preferred_i4_with_relief(size_t bytes, bool prefer_vram) {
-    if (lggpu_bo* bo = lggpu_rt_alloc_preferred(bytes, prefer_vram, false)) return bo;
-    lggpu_internal_trim_gemm_i8(bytes);
-    lggpu_internal_trim_gemv_i8(bytes);
-    lggpu_internal_trim_gemv_q4k(bytes);
-    lggpu_internal_trim_gemv_q6k(bytes);
-    lggpu_rt_release_free_list();
-    return lggpu_rt_alloc_preferred(bytes, prefer_vram, false);
+    return lggpu_rt_alloc_preferred_with_relief(bytes, prefer_vram, &trim_gemv_i4_cb, nullptr);
 }
 
 size_t pack_cap_bytes() {
-    static const size_t cached = []() -> size_t {
-        const char* s = std::getenv("LGGPU_PACK_CAP_MB");
-        if (s && *s) {
-            char* end = nullptr;
-            long mb = std::strtol(s, &end, 10);
-            if (end && *end == '\0' && mb >= 16) return static_cast<size_t>(mb) << 20;
-        }
-        return 1536ull << 20;
-    }();
+    static const size_t cached =
+        lggpu_rt_env_mb_bytes("LGGPU_PACK_CAP_MB", 10, 16, 1ll << 20, 1536ull << 20);
     return cached;
 }
 
@@ -130,6 +123,7 @@ bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
 
 const PackEntryI4* get_packed_i4(const uint8_t* w, const float* s,
                                  int64_t n, int64_t k, int64_t np, int64_t k_tier) {
+    ensure_gemv_i4_hooks();
     {
         auto it = g_gemv_i4.packs_idx.find(w);
         if (it != g_gemv_i4.packs_idx.end()) {
@@ -143,22 +137,18 @@ const PackEntryI4* get_packed_i4(const uint8_t* w, const float* s,
     const size_t w_want = static_cast<size_t>(np) * static_cast<size_t>(k_tier / 2);
     const size_t s_want = static_cast<size_t>(np) * static_cast<size_t>(k_tier / 128) * sizeof(float);
     const size_t cap = pack_cap_bytes();
-    if (!g_gemv_i4.packs.empty() && g_gemv_i4.pack_bytes + w_want + s_want > cap) {
-        lggpu_rt_sync();
-    }
-    bool evicted = false;
-    while (!g_gemv_i4.packs.empty() && g_gemv_i4.pack_bytes + w_want + s_want > cap) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_gemv_i4.packs.size(); ++i) {
-            if (g_gemv_i4.packs[i].stamp < g_gemv_i4.packs[lru].stamp) lru = i;
-        }
-        if (g_gemv_i4.packs.size() == 1 && g_gemv_i4.pack_bytes + w_want + s_want <= 2 * cap) break;
-        g_gemv_i4.pack_bytes -= (g_gemv_i4.packs[lru].w_bytes + g_gemv_i4.packs[lru].s_bytes);
-        lggpu_rt_free_internal(g_gemv_i4.packs[lru].w_bo);
-        lggpu_rt_free_internal(g_gemv_i4.packs[lru].s_bo);
-        g_gemv_i4.packs.erase(g_gemv_i4.packs.begin() + static_cast<long>(lru));
-        evicted = true;
-    }
+    const size_t before_sz = g_gemv_i4.packs.size();
+    lggpu::rt::cache::evict_lru_to_fit(
+        g_gemv_i4.packs, g_gemv_i4.pack_bytes, cap, w_want + s_want,
+        [](const PackEntryI4& p) { return p.stamp; },
+        [](const PackEntryI4& p) { return p.w_bytes + p.s_bytes; },
+        [](PackEntryI4& p) {
+            lggpu_rt_free_internal(p.w_bo);
+            lggpu_rt_free_internal(p.s_bo);
+        },
+        []() { lggpu_rt_sync(); },
+        2 * cap);
+    const bool evicted = (g_gemv_i4.packs.size() != before_sz);
 
     lggpu_bo* w_bo = alloc_preferred_i4_with_relief(w_want, true);
     if (!w_bo) {
@@ -187,59 +177,54 @@ const PackEntryI4* get_packed_i4(const uint8_t* w, const float* s,
     return &g_gemv_i4.packs.back();
 }
 
-} // namespace
-
-void lggpu_internal_invalidate_gemv_i4(uintptr_t lo, uintptr_t hi) {
+void invalidate_gemv_i4_cb(const void* cpu_lo, size_t size, void*) {
+    if (!cpu_lo || size == 0) return;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(cpu_lo);
+    const uintptr_t hi = lo + static_cast<uintptr_t>(size);
     std::lock_guard<std::mutex> lk(g_gemv_i4.mu);
-    bool erased = false;
-    for (size_t i = 0; i < g_gemv_i4.packs.size();) {
-        const uintptr_t wp = reinterpret_cast<uintptr_t>(g_gemv_i4.packs[i].w);
-        const uintptr_t sp = reinterpret_cast<uintptr_t>(g_gemv_i4.packs[i].s);
-        if ((wp >= lo && wp < hi) || (sp >= lo && sp < hi)) {
-            g_gemv_i4.pack_bytes -= (g_gemv_i4.packs[i].w_bytes + g_gemv_i4.packs[i].s_bytes);
-            lggpu_rt_free_internal(g_gemv_i4.packs[i].w_bo);
-            lggpu_rt_free_internal(g_gemv_i4.packs[i].s_bo);
-            g_gemv_i4.packs.erase(g_gemv_i4.packs.begin() + static_cast<long>(i));
-            erased = true;
-        } else {
-            ++i;
-        }
-    }
-    if (erased) rebuild_packs_i4_idx();
+    const size_t erased = lggpu::rt::cache::invalidate_entries(
+        g_gemv_i4.packs, g_gemv_i4.pack_bytes,
+        [](const PackEntryI4& p) { return p.w_bytes + p.s_bytes; },
+        [lo, hi](const PackEntryI4& p) {
+            const uintptr_t wp = reinterpret_cast<uintptr_t>(p.w);
+            const uintptr_t sp = reinterpret_cast<uintptr_t>(p.s);
+            return (wp >= lo && wp < hi) || (sp >= lo && sp < hi);
+        },
+        [](PackEntryI4& p) {
+            lggpu_rt_free_internal(p.w_bo);
+            lggpu_rt_free_internal(p.s_bo);
+        });
+    if (erased > 0) rebuild_packs_i4_idx();
 }
+
+size_t trim_gemv_i4_cb(size_t target_bytes, void*) {
+    std::unique_lock<std::mutex> lk(g_gemv_i4.mu, std::try_to_lock);
+    if (!lk.owns_lock() || g_gemv_i4.packs.empty()) return 0;
+    const size_t before_sz = g_gemv_i4.packs.size();
+    const size_t freed = lggpu::rt::cache::trim_lru(
+        g_gemv_i4.packs, g_gemv_i4.pack_bytes, target_bytes,
+        [](const PackEntryI4& p) { return p.stamp; },
+        [](const PackEntryI4& p) { return p.w_bytes + p.s_bytes; },
+        [](PackEntryI4& p) {
+            lggpu_rt_free_internal(p.w_bo);
+            lggpu_rt_free_internal(p.s_bo);
+        },
+        []() { lggpu_rt_sync(); });
+    if (g_gemv_i4.packs.size() != before_sz) rebuild_packs_i4_idx();
+    return freed;
+}
+
+} // namespace
 
 void lggpu_internal_clear_gemv_i4(void) {
     std::lock_guard<std::mutex> lk(g_gemv_i4.mu);
-    for (PackEntryI4& p : g_gemv_i4.packs) {
-        lggpu_rt_free_internal(p.w_bo);
-        lggpu_rt_free_internal(p.s_bo);
-    }
-    g_gemv_i4.packs.clear();
+    lggpu::rt::cache::clear_entries(
+        g_gemv_i4.packs, g_gemv_i4.pack_bytes,
+        [](PackEntryI4& p) {
+            lggpu_rt_free_internal(p.w_bo);
+            lggpu_rt_free_internal(p.s_bo);
+        });
     g_gemv_i4.packs_idx.clear();
-    g_gemv_i4.pack_bytes = 0;
-}
-
-size_t lggpu_internal_trim_gemv_i4(size_t target_bytes) {
-    std::unique_lock<std::mutex> lk(g_gemv_i4.mu, std::try_to_lock);
-    if (!lk.owns_lock() || g_gemv_i4.packs.empty()) return 0;
-    lggpu_rt_sync();
-    size_t freed = 0;
-    bool evicted = false;
-    while (!g_gemv_i4.packs.empty() && freed < target_bytes) {
-        size_t lru = 0;
-        for (size_t i = 1; i < g_gemv_i4.packs.size(); ++i) {
-            if (g_gemv_i4.packs[i].stamp < g_gemv_i4.packs[lru].stamp) lru = i;
-        }
-        const size_t pb = g_gemv_i4.packs[lru].w_bytes + g_gemv_i4.packs[lru].s_bytes;
-        freed += pb;
-        g_gemv_i4.pack_bytes -= pb;
-        lggpu_rt_free_internal(g_gemv_i4.packs[lru].w_bo);
-        lggpu_rt_free_internal(g_gemv_i4.packs[lru].s_bo);
-        g_gemv_i4.packs.erase(g_gemv_i4.packs.begin() + static_cast<long>(lru));
-        evicted = true;
-    }
-    if (evicted) rebuild_packs_i4_idx();
-    return freed;
 }
 
 extern "C" {
@@ -309,30 +294,19 @@ bool lggpu_gemv_i4(
         ka_heap.assign(ka_bytes, 0);
         ka = ka_heap.data();
     }
-    uint32_t n_off = 0, np_off = 0;
-    const uint32_t arg_cnt = lggpu_rt_kernel_arg_count(img);
-    for (uint32_t i = 0; i < arg_cnt; ++i) {
-        lggpu_kernel_arg_desc ad{};
-        if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka_bytes) return false;
-        if (ad.kind == 1) {
-            const uint64_t va = (i == 0) ? pk->w_bo->va
-                : (i == 1)               ? g_gemv_i4.x->va
-                : (i == 2)               ? (direct_y ? y_va : g_gemv_i4.y->va)
-                : (i == 3)               ? pk->s_bo->va
-                                         : g_gemv_i4.cnt->va;
-            std::memcpy(ka + ad.off, &va, 8);
-        } else if (i == 5) {
-            n_off = ad.off;
-        } else if (i == 6) {
-            np_off = ad.off;
-        }
-    }
-    const uint32_t n32 = static_cast<uint32_t>(np);
-    std::memcpy(ka + n_off, &n32, 4);
-    if (np_off != 0) std::memcpy(ka + np_off, &n32, 4);
-
+    const uint64_t ptrs[7] = {
+        pk->w_bo->va,
+        g_gemv_i4.x->va,
+        direct_y ? y_va : g_gemv_i4.y->va,
+        pk->s_bo->va,
+        g_gemv_i4.cnt->va,
+        static_cast<uint64_t>(np),
+        static_cast<uint64_t>(np)};
     const uint32_t items = static_cast<uint32_t>(waves * 32);
-    lggpu_rt_write_record(ka, ka_bytes_hdr - 100u, items, 1u, 32u);
+    if (!lggpu_rt_kernel_build_kernarg(
+            img, ptrs, 7u, ka, ka_bytes, items, 1u, 32u)) {
+        return false;
+    }
 
     lggpu_launch_params lp{};
     lp.prog_va = lggpu_rt_kernel_prog_va(img, 0);

@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "lggpu_rt_pack.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,139 +18,7 @@ void lggpu_blas_forget_weight(const void* ptr);
 void lggpu_blas_invalidate_range(const void* cpu_lo, size_t size);
 void lggpu_blas_clear_caches(void);
 
-/* ---- Host LSX Quantize / Pack / Dequant Primitives ---------------------- */
-void lggpu_quant_rowwise_f32_i8(
-    const float* x,
-    int8_t* q_out,
-    float* a_scale,
-    int64_t m,
-    int64_t k);
-
-void lggpu_quant_rowwise_f32_i8_stats(
-    const float* x,
-    int8_t* q_out,
-    float* a_scale,
-    float* row_amax,
-    float* row_sabs,
-    int64_t m,
-    int64_t k);
-
-float lggpu_quant_row_f32_i8_clamped(
-    const float* x_row,
-    int8_t* q_row,
-    int64_t k,
-    float clamp_amax);
-
-void lggpu_quant_rowwise_slice_f32_i8(
-    const float* x,
-    int8_t* q_out,
-    float* a_scale,
-    int64_t m,
-    int64_t k_src,
-    int64_t k_off,
-    int64_t kc);
-
-void lggpu_pack_a_i8(
-    const int8_t* a,
-    int64_t m_real,
-    int64_t m_pad,
-    int64_t k_src,
-    int64_t k_off,
-    int64_t kc,
-    int kb_stride,
-    int32_t* packed);
-
-void lggpu_pack_b_nk_i8(
-    const int8_t* w_nk,
-    int64_t n_off,
-    int64_t nc_real,
-    int64_t nc_pad,
-    int64_t k_src,
-    int64_t k_off,
-    int64_t kc,
-    int kb_stride,
-    int32_t* packed);
-
-void lggpu_pack_b_nk_i4_to_i8(
-    const uint8_t* w_packed,
-    const float* scales,
-    int64_t group_size,
-    int64_t n_off,
-    int64_t nc_real,
-    int64_t nc_pad,
-    int64_t k_src,
-    int64_t k_off,
-    int64_t kc,
-    int kb_stride,
-    int32_t* packed,
-    float* w_chunk_scale);
-
-void lggpu_dequant_c_i32_f32(
-    const int32_t* acc,
-    const float* a_scale,
-    const float* w_scale,
-    float* out,
-    int64_t m,
-    int64_t n_total,
-    int64_t n_off,
-    int64_t nc);
-
-void lggpu_dequant_c_i32_f32_strided(
-    const int32_t* acc,
-    int64_t acc_stride,
-    const float* a_scale,
-    const float* w_scale_slice,
-    float* out,
-    int64_t m,
-    int64_t n_total,
-    int64_t n_off,
-    int64_t nc);
-
-void lggpu_add_i32_strided(
-    int32_t* dst,
-    const int32_t* src,
-    int64_t m,
-    int64_t nc_real,
-    int64_t src_stride);
-
-void lggpu_add_bias_rows_strided_f32(
-    float* out,
-    int64_t ldc,
-    const float* bias,
-    int64_t m,
-    int64_t nc);
-
-void lggpu_pack_gemv_i8_u4(
-    const int8_t* w_nk,
-    int64_t n,
-    int64_t np,
-    int64_t k,
-    int64_t k_tier,
-    uint8_t* dst);
-
-void lggpu_unpack_gemv_i8_u4(
-    const uint8_t* packed,
-    int64_t n,
-    int64_t k,
-    int8_t* dst);
-
-void lggpu_pack_gemv_i4_q4(
-    const uint8_t* w_q4,
-    const float* s,
-    int64_t n,
-    int64_t np,
-    int64_t k,
-    int64_t k_tier,
-    uint8_t* w_dst,
-    float* s_dst);
-
-void lggpu_prepare_gemv_i4_x(
-    int64_t k,
-    int64_t k_tier,
-    const float* x,
-    float* x_dev);
-
-float lggpu_lsx_sum_f32(const float* x, int64_t n);
+/* Host LSX quantize / pack / dequant primitives live in lggpu_rt_pack.h. */
 
 /* ---- Decode GEMV (m = 1): INT8 (v12u) & INT4 group_size=128 (v13u) ---- */
 bool lggpu_gemv_i8_preferred(int64_t n, int64_t k);

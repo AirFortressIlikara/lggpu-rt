@@ -79,39 +79,33 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
 
 size_t pack_cap_bytes() {
     static const size_t cap = []() -> size_t {
-        const char* s = std::getenv("LGGPU_PACK_CACHE_MB");
-        if (!s || !*s) s = std::getenv("LGGPU_WEIGHT_CACHE_MB");
-        if (s && *s) {
-            char* end = nullptr;
-            long mb = std::strtol(s, &end, 10);
-            if (end && *end == '\0' && mb >= 16) return static_cast<size_t>(mb) << 20;
-        }
-        return 1536ull << 20;
+        const char* s = lggpu_rt_env_str("LGGPU_PACK_CACHE_MB");
+        if (!s || !*s) s = lggpu_rt_env_str("LGGPU_WEIGHT_CACHE_MB");
+        return lggpu_rt_parse_mb_bytes(s, 10, 16, 1ll << 20, 1536ull << 20);
     }();
     return cap;
 }
 
 int64_t gemv_min_macs() {
-    static const int64_t cached = []() -> int64_t {
-        const char* s = std::getenv("LGGPU_GEMV_MIN_MACS");
-        if (s && *s) {
-            char* end = nullptr;
-            long long v = std::strtoll(s, &end, 10);
-            if (end && *end == '\0' && v >= 0) return static_cast<int64_t>(v);
-        }
-        return 393216ll;
-    }();
+    static const int64_t cached =
+        lggpu_rt_env_i64("LGGPU_GEMV_MIN_MACS", 10, 0, INT64_MAX, 393216ll);
     return cached;
 }
 
+void invalidate_gemv_q4k_cb(const void* cpu_lo, size_t size, void*);
+size_t trim_gemv_q4k_cb(size_t target_bytes, void*);
+
+std::once_flag g_q4k_hooks_once;
+void ensure_q4k_hooks() {
+    std::call_once(g_q4k_hooks_once, [] {
+        lggpu_rt_cache_register(&invalidate_gemv_q4k_cb, nullptr);
+        lggpu_rt_cache_register_trim(&trim_gemv_q4k_cb, nullptr);
+    });
+}
+
 lggpu_bo* alloc_preferred_q4k_with_relief(size_t bytes, bool prefer_vram) {
-    if (lggpu_bo* bo = lggpu_rt_alloc_preferred(bytes, prefer_vram, false)) return bo;
-    lggpu_internal_trim_gemm_i8(bytes);
-    lggpu_internal_trim_gemv_i8(bytes);
-    lggpu_internal_trim_gemv_i4(bytes);
-    lggpu_internal_trim_gemv_q6k(bytes);
-    lggpu_rt_release_free_list();
-    return lggpu_rt_alloc_preferred(bytes, prefer_vram, false);
+    ensure_q4k_hooks();
+    return lggpu_rt_alloc_preferred_with_relief(bytes, prefer_vram, &trim_gemv_q4k_cb, nullptr);
 }
 
 struct Segment {
@@ -391,9 +385,10 @@ bool ensure_work_bo_locked(size_t need_bytes) {
     return true;
 }
 
-} // namespace
-
-void lggpu_internal_invalidate_gemv_q4k(uintptr_t lo, uintptr_t hi) {
+void invalidate_gemv_q4k_cb(const void* cpu_lo, size_t size, void*) {
+    if (!cpu_lo || size == 0) return;
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(cpu_lo);
+    const uintptr_t hi = lo + static_cast<uintptr_t>(size);
     std::lock_guard<std::mutex> lk(g_q4k.mu);
     for (auto it = g_q4k.map.begin(); it != g_q4k.map.end();) {
         bool hit = false;
@@ -416,23 +411,9 @@ void lggpu_internal_invalidate_gemv_q4k(uintptr_t lo, uintptr_t hi) {
     }
 }
 
-void lggpu_internal_clear_gemv_q4k(void) {
-    std::lock_guard<std::mutex> lk(g_q4k.mu);
-    for (auto& kv : g_q4k.map) {
-        free_entry_bos(kv.second);
-    }
-    g_q4k.map.clear();
-    g_q4k.lru.clear();
-    g_q4k.total_bytes = 0;
-    if (g_q4k.work_bo) {
-        lggpu_rt_free_internal(g_q4k.work_bo);
-        g_q4k.work_bo = nullptr;
-        g_q4k.work_cap = 0;
-    }
-}
-
-size_t lggpu_internal_trim_gemv_q4k(size_t target_bytes) {
-    std::lock_guard<std::mutex> lk(g_q4k.mu);
+size_t trim_gemv_q4k_cb(size_t target_bytes, void*) {
+    std::unique_lock<std::mutex> lk(g_q4k.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return 0;
     size_t freed = 0;
     while (!g_q4k.lru.empty() && freed < target_bytes) {
         CacheKey victim = g_q4k.lru.back();
@@ -446,6 +427,23 @@ size_t lggpu_internal_trim_gemv_q4k(size_t target_bytes) {
         }
     }
     return freed;
+}
+
+} // namespace
+
+void lggpu_internal_clear_gemv_q4k(void) {
+    std::lock_guard<std::mutex> lk(g_q4k.mu);
+    for (auto& kv : g_q4k.map) {
+        free_entry_bos(kv.second);
+    }
+    g_q4k.map.clear();
+    g_q4k.lru.clear();
+    g_q4k.total_bytes = 0;
+    if (g_q4k.work_bo) {
+        lggpu_rt_free_internal(g_q4k.work_bo);
+        g_q4k.work_bo = nullptr;
+        g_q4k.work_cap = 0;
+    }
 }
 
 extern "C" {

@@ -52,6 +52,14 @@ set(LGGPU_RT_SOURCES
     src/va_pool.cpp
     src/kernel_registry.cpp
     src/rt_core.cpp
+    src/rt_sync.cpp
+    src/rt_mem.cpp
+    src/rt_host.cpp
+    src/rt_cache.cpp
+    src/rt_image.cpp
+    src/rt_pool.cpp
+    src/rt_outbo.cpp
+    src/rt_outbo_default.cpp
     "${GENERATED_KERNEL_C}"
 )
 
@@ -119,13 +127,17 @@ if(LGGPU_RT_BUILD_TESTS)
     add_executable(lggpu_rt_test tests/lggpu_rt_test.c)
     target_link_libraries(lggpu_rt_test PRIVATE lggpu_blas lggpu_rt m)
 
-    add_executable(lggpu_pool_test tests/va_pool_test.cpp src/va_pool.cpp)
+    add_executable(lggpu_pool_test tests/va_pool_test.cpp src/va_pool.cpp src/rt_pool.cpp src/rt_host.cpp)
     target_include_directories(lggpu_pool_test PRIVATE include src)
     target_link_libraries(lggpu_pool_test PRIVATE Threads::Threads m)
 
-    add_executable(lggpu_kernel_test tests/kernel_registry_test.cpp src/kernel_registry.cpp)
+    add_executable(lggpu_kernel_test tests/kernel_registry_test.cpp src/kernel_registry.cpp src/rt_host.cpp src/rt_image.cpp)
     target_include_directories(lggpu_kernel_test PRIVATE include src)
     target_link_libraries(lggpu_kernel_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_image_test tests/image_test.cpp src/rt_image.cpp src/rt_host.cpp)
+    target_include_directories(lggpu_image_test PRIVATE include)
+    target_link_libraries(lggpu_image_test PRIVATE Threads::Threads m)
 
     add_executable(lggpu_kcd_env_test
         tests/kcd_env_test.c
@@ -133,6 +145,47 @@ if(LGGPU_RT_BUILD_TESTS)
         src/kcd/lggpu_kcd_launch.c)
     target_include_directories(lggpu_kcd_env_test PRIVATE include src src/kcd)
     target_link_libraries(lggpu_kcd_env_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_sync_test tests/sync_test.cpp src/rt_sync.cpp)
+    target_include_directories(lggpu_sync_test PRIVATE include)
+    target_link_libraries(lggpu_sync_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_mem_stats_test tests/mem_stats_test.cpp src/rt_mem.cpp)
+    target_include_directories(lggpu_mem_stats_test PRIVATE include)
+    target_link_libraries(lggpu_mem_stats_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_host_test tests/host_test.cpp src/rt_host.cpp)
+    target_include_directories(lggpu_host_test PRIVATE include)
+    target_link_libraries(lggpu_host_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_cache_test tests/cache_test.cpp src/rt_cache.cpp)
+    target_include_directories(lggpu_cache_test PRIVATE include)
+    target_link_libraries(lggpu_cache_test PRIVATE Threads::Threads m)
+
+    add_executable(lggpu_outbo_pool_test tests/outbo_pool_test.cpp src/rt_outbo.cpp)
+    target_include_directories(lggpu_outbo_pool_test PRIVATE include)
+    target_link_libraries(lggpu_outbo_pool_test PRIVATE Threads::Threads m)
+
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
+        add_executable(lggpu_pack_test tests/pack_test.cpp src/pack_lsx.cpp)
+        target_include_directories(lggpu_pack_test PRIVATE include)
+        target_compile_options(lggpu_pack_test PRIVATE -O3 -mlsx -fno-math-errno)
+        target_link_libraries(lggpu_pack_test PRIVATE Threads::Threads m)
+    endif()
+
+    add_executable(lggpu_sync_board_test tests/sync_board_test.cpp)
+    target_include_directories(lggpu_sync_board_test PRIVATE include)
+    # rt_core's free hook calls lggpu_blas_invalidate_range and blas calls back
+    # into the runtime, so resolve the pair as a group.
+    target_link_libraries(lggpu_sync_board_test PRIVATE
+        -Wl,--start-group lggpu_blas lggpu_rt -Wl,--end-group
+        Threads::Threads m)
+
+    add_executable(lggpu_outbo_board_test tests/outbo_board_test.cpp)
+    target_include_directories(lggpu_outbo_board_test PRIVATE include)
+    target_link_libraries(lggpu_outbo_board_test PRIVATE
+        -Wl,--start-group lggpu_blas lggpu_rt -Wl,--end-group
+        Threads::Threads m)
 endif()
 
 include(GNUInstallDirs)
@@ -144,5 +197,8 @@ if(LGGPU_RT_BUILD_SHARED)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-install(FILES include/lggpu_rt.h include/lggpu_blas.h
+install(FILES include/lggpu_rt.h include/lggpu_blas.h include/lggpu_rt_sync.h
+    include/lggpu_rt_mem.h include/lggpu_rt_mem.hpp include/lggpu_rt_host.h
+    include/lggpu_rt_cache.h include/lggpu_rt_cache.hpp include/lggpu_rt_image.h include/lggpu_rt_pool.h
+    include/lggpu_rt_outbo.h include/lggpu_rt_pack.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

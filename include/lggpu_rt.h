@@ -33,11 +33,16 @@
  *   wait for completion.  High-level lggpu_blas.h functions acquire this lock
  *   after their per-operator mutex, so callers must not hold
  *   lggpu_rt_acquire() while calling them.
+ * - The single-device stream/event primitives live in lggpu_rt_sync.h.  Their
+ *   sync/query paths call the installed sync callback; an event handle itself
+ *   is not synchronized for concurrent use.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "lggpu_rt_image.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -157,18 +162,7 @@ static inline void lggpu_rt_write_record(
     uint64_t items,
     uint32_t groups,
     uint32_t wg) {
-    uint64_t v64;
-    uint32_t v32;
-    v64 = items; __builtin_memcpy(base + rec_off + 48, &v64, 8);
-    v64 = 1;     __builtin_memcpy(base + rec_off + 56, &v64, 8);
-    v64 = 1;     __builtin_memcpy(base + rec_off + 64, &v64, 8);
-    v32 = groups; __builtin_memcpy(base + rec_off + 72, &v32, 4);
-    v32 = 1;     __builtin_memcpy(base + rec_off + 76, &v32, 4);
-    v32 = 1;     __builtin_memcpy(base + rec_off + 80, &v32, 4);
-    v32 = 1u | ((groups & 0xffffu) << 8); __builtin_memcpy(base + rec_off + 84, &v32, 4);
-    v32 = wg;    __builtin_memcpy(base + rec_off + 88, &v32, 4);
-    v32 = 1;     __builtin_memcpy(base + rec_off + 92, &v32, 4);
-    v32 = 1;     __builtin_memcpy(base + rec_off + 96, &v32, 4);
+    lggpu_rt_write_geom_record(base, rec_off, items, groups, wg);
 }
 
 #ifdef __cplusplus

@@ -68,6 +68,17 @@ struct lggpu_kcd_launch_spec {
 };
 /* Convert the screen's still-empty DRM VM to KCD before Mesa maps any BO. */
 int lggpu_kcd_launch_prepare(int drm_fd);
+/* Open a KCD render node (preferred_node or "/dev/dri/renderD128", optionally
+ * falling back to "/dev/kfd" when try_kfd_fallback != 0) and convert its
+ * still-empty DRM VM to KCD via lggpu_kcd_launch_prepare(fd).
+ * Returns the open fd (>= 0) on success, or -1 on failure (with positive errno
+ * stored in *out_errno when non-NULL).  If lggpu_kcd_launch_prepare fails, the
+ * opened fd is intentionally leaked for the process lifetime because closing it
+ * there can block in loonggpu_vm_fini. */
+int lggpu_kcd_launch_open_node(
+    const char* preferred_node,
+    int try_kfd_fallback,
+    int* out_errno);
 /* Lazily inits one device+queue; builds .kd + kernarg + the vendor's direct
  * (kernel_object) stream; submits.  Returns 0, or negative errno/status.  T1:
  * exactly one queue, ever.

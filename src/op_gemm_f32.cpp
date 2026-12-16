@@ -129,18 +129,10 @@ bool launch_fgemm32_tile(
         static_cast<uint64_t>(n_pad) | (static_cast<uint64_t>(m_pad) << 16),
         g_f32.tickets->va,
         0, 0, 0};
-    const uint32_t arg_cnt = std::min<uint32_t>(lggpu_rt_kernel_arg_count(img), 8u);
-    for (uint32_t i = 0; i < arg_cnt; ++i) {
-        lggpu_kernel_arg_desc ad{};
-        if (!lggpu_rt_kernel_arg(img, i, &ad) || ad.off + ad.size > ka.size()) return false;
-        if (ad.kind == 1) {
-            std::memcpy(ka.data() + ad.off, &ptrs[i], 8);
-        } else {
-            uint32_t v = static_cast<uint32_t>(ptrs[i]);
-            std::memcpy(ka.data() + ad.off, &v, ad.size);
-        }
+    if (!lggpu_rt_kernel_build_kernarg(
+            img, ptrs, 8u, ka.data(), ka.size(), items, 1u, 32u)) {
+        return false;
     }
-    lggpu_rt_write_record(ka.data(), ka_hdr - 100u, items, 1u, 32u);
 
     if (lggpu_rt_kernel_version(img) < 6) {
         uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, 0));
