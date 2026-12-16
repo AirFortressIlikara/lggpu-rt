@@ -267,6 +267,56 @@ int test_embedded_lookup() {
         std::fprintf(stderr, "FAIL: prepare_slot_copy did not patch ABI 5 slot 1 (0x%x)\n", slot_copy[14]);
         return 1;
     }
+
+    // Typed args + ABI 4 geometry + patch records.
+    std::vector<uint32_t> abi4(14 + 4 * 3 + 2 * 2 + 12, 0);
+    abi4[0] = LGGPU_RT_LGB_MAGIC_VAL;
+    abi4[1] = 4u;
+    abi4[2] = static_cast<uint32_t>(abi4.size() * 4u);
+    abi4[3] = 48u;
+    abi4[4] = 3u;
+    abi4[5] = 2u;
+    abi4[6] = 128u;
+    abi4[7] = 16u;
+    abi4[8] = 16u;
+    abi4[11] = 48u;
+    // arg 0 ptr @ 0, arg 1 scalar @ 8, arg 2 ptr @ 16 (out-of-order relative to types)
+    abi4[14] = 1u; abi4[15] = 8u; abi4[16] = 0u;
+    abi4[18] = 0u; abi4[19] = 4u; abi4[20] = 8u;
+    abi4[22] = 1u; abi4[23] = 8u; abi4[24] = 16u;
+    // patch 0: kernarg[72] -> code[1]; patch 1: UINT32_MAX (wg) -> code[4]
+    const uint32_t pbase = 14u + 4u * 3u;
+    abi4[pbase + 0] = 24u + 72u;
+    abi4[pbase + 1] = 1u;
+    abi4[pbase + 2] = 0xffffffffu;
+    abi4[pbase + 3] = 4u;
+    lggpu_rt_image_header h4{};
+    if (!lggpu_rt_image_parse(abi4.data(), abi4.size() * 4u, &h4)) return 1;
+    const uint64_t pts[2] = {0x1122334455667788ull, 0xaabbccddeeff0011ull};
+    const uint32_t scs[1] = {42u};
+    std::vector<uint8_t> k4(128u, 0);
+    uint32_t args_end4 = 0u;
+    if (!lggpu_rt_image_fill_typed_args(abi4.data(), &h4, pts, 2u, scs, 1u, k4.data(), k4.size(), &args_end4) ||
+        args_end4 != 24u || lggpu_rt_image_args_end(abi4.data(), &h4) != 24u) {
+        std::fprintf(stderr, "FAIL: fill_typed_args mismatch\n");
+        return 1;
+    }
+    uint64_t p0_rd = 0, p1_rd = 0;
+    uint32_t s0_rd = 0;
+    std::memcpy(&p0_rd, k4.data() + 0u, 8u);
+    std::memcpy(&s0_rd, k4.data() + 8u, 4u);
+    std::memcpy(&p1_rd, k4.data() + 16u, 8u);
+    if (p0_rd != pts[0] || s0_rd != scs[0] || p1_rd != pts[1]) {
+        std::fprintf(stderr, "FAIL: fill_typed_args values mismatch\n");
+        return 1;
+    }
+    uint32_t code4[12]{};
+    if (!lggpu_rt_image_apply_abi4_geometry(
+            abi4.data(), &h4, args_end4, k4.data(), k4.size(), 1024ull, 32u, 32u, code4, 12u) ||
+        code4[1] != 32u || code4[4] != 32u) {
+        std::fprintf(stderr, "FAIL: apply_abi4_geometry mismatch\n");
+        return 1;
+    }
     return 0;
 }
 

@@ -181,6 +181,100 @@ static inline bool lggpu_rt_image_build_kernarg(
     return true;
 }
 
+static inline uint32_t lggpu_rt_image_args_end(
+    const void* header_words,
+    const lggpu_rt_image_header* hdr) {
+    if (!header_words || !hdr) return 0u;
+    const uint32_t* w = (const uint32_t*)header_words;
+    uint32_t args_end = 0u;
+    for (uint32_t i = 0; i < hdr->arg_count; ++i) {
+        const uint32_t size = w[LGGPU_RT_LGB_HEADER_WORDS + 4u * i + 1u];
+        const uint32_t off  = w[LGGPU_RT_LGB_HEADER_WORDS + 4u * i + 2u];
+        if (off + size > args_end) args_end = off + size;
+    }
+    return args_end;
+}
+
+/* Fill separated pointer (`kind == 1`, 8 B) and 32-bit scalar (`kind != 1`,
+ * 4 B) positional arguments into `out[0..out_bytes-1]`. */
+static inline bool lggpu_rt_image_fill_typed_args(
+    const void* header_words,
+    const lggpu_rt_image_header* hdr,
+    const uint64_t* ptrs,
+    uint32_t n_ptrs,
+    const uint32_t* scalars,
+    uint32_t n_scalars,
+    uint8_t* out,
+    size_t out_bytes,
+    uint32_t* out_args_end) {
+    if (!header_words || !hdr || !out) return false;
+    const uint32_t* w = (const uint32_t*)header_words;
+    uint32_t pi = 0u;
+    uint32_t si = 0u;
+    uint32_t args_end = 0u;
+    for (uint32_t i = 0; i < hdr->arg_count; ++i) {
+        const uint32_t kind = w[LGGPU_RT_LGB_HEADER_WORDS + 4u * i + 0u];
+        const uint32_t size = w[LGGPU_RT_LGB_HEADER_WORDS + 4u * i + 1u];
+        const uint32_t off  = w[LGGPU_RT_LGB_HEADER_WORDS + 4u * i + 2u];
+        if (size == 0u || size > 8u || (uint64_t)off + (uint64_t)size > (uint64_t)out_bytes) {
+            return false;
+        }
+        if (kind == 1u) {
+            if (!ptrs || pi >= n_ptrs || size != 8u) return false;
+            __builtin_memcpy(out + off, &ptrs[pi++], 8u);
+        } else {
+            if (!scalars || si >= n_scalars || size != 4u) return false;
+            __builtin_memcpy(out + off, &scalars[si++], 4u);
+        }
+        const uint32_t end = off + size;
+        if (end > args_end) args_end = end;
+    }
+    if (out_args_end) *out_args_end = args_end;
+    return true;
+}
+
+/* Write ABI < 5 84-byte geometry block (WorkGroupOffsets=0,
+ * GlobalWorkSize[0]=items, NumWorkgroups[0]=groups) at align8(args_end) and
+ * apply up to 7 patch records into `code_words[0..insn_words-1]`. */
+static inline bool lggpu_rt_image_apply_abi4_geometry(
+    const void* header_words,
+    const lggpu_rt_image_header* hdr,
+    uint32_t args_end,
+    uint8_t* out,
+    size_t out_bytes,
+    uint64_t items,
+    uint32_t groups,
+    uint32_t wg,
+    uint32_t* code_words,
+    uint32_t insn_words) {
+    if (!header_words || !hdr || !out) return false;
+    const uint32_t geometry = (args_end + 7u) & ~7u;
+    if ((uint64_t)geometry + 84ull > (uint64_t)out_bytes) return false;
+    uint64_t v64 = 0u;
+    __builtin_memcpy(out + geometry + 24u, &v64, 8u);
+    v64 = items;
+    __builtin_memcpy(out + geometry + 48u, &v64, 8u);
+    uint32_t v32 = groups;
+    __builtin_memcpy(out + geometry + 72u, &v32, 4u);
+    if (hdr->patch_count > 0u) {
+        if (!code_words) return false;
+        const uint32_t* w = (const uint32_t*)header_words;
+        const uint32_t patch_base = LGGPU_RT_LGB_HEADER_WORDS + 4u * hdr->arg_count;
+        for (uint32_t slot = 0; slot < hdr->patch_count && slot < 7u; ++slot) {
+            const uint32_t blob_off = w[patch_base + 2u * slot];
+            const uint32_t code_idx = w[patch_base + 2u * slot + 1u];
+            uint32_t value = wg;
+            if (blob_off != 0xffffffffu) {
+                if ((uint64_t)blob_off + 4ull > (uint64_t)out_bytes) return false;
+                __builtin_memcpy(&value, out + blob_off, 4u);
+            }
+            if (code_idx + 1u >= insn_words) return false;
+            code_words[code_idx] = value;
+        }
+    }
+    return true;
+}
+
 /* Compute tile/ticket geometry for rectangular output tiles (tile_r x tile_c)
  * with K%16==0, max_blocks <= 0xffff, and parallel wave count <= max_waves. */
 static inline bool lggpu_rt_geom_for_rect(
