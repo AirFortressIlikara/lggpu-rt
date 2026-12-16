@@ -3,6 +3,7 @@
 #define LGGPU_RT_BLAS_INTERNAL_H
 
 #include "lggpu_blas.h"
+#include "lggpu_rt_gemv.hpp"
 #include "lggpu_rt_sync.hpp"
 #include "rt_internal.h"
 
@@ -126,27 +127,20 @@ inline bool lggpu_blas_gemv_strip_geom(
     int64_t* out_npad,
     int* out_cl,
     int64_t* out_waves) {
-    if (n <= 0 || k <= 0 || k_tier <= 0) return false;
-    int cl = (n >= cl4_threshold) ? 4 : ((n > 1024) ? 2 : 1);
-    if (cl > cap_cl && ((n + 32LL * cap_cl - 1) / (32LL * cap_cl)) <= 2048) {
-        cl = cap_cl;
+    lggpu::rt::gemv::StripGeom g{};
+    if (!lggpu::rt::gemv::compute_strip_geom(
+            n, k, k_tier, true, cl4_threshold, cap_cl, 0, 0, 0, &g)) {
+        return false;
     }
-    const int64_t strip_cols = 32LL * cl;
-    const int64_t n_pad = ((n + strip_cols - 1) / strip_cols) * strip_cols;
-    const int64_t waves = n_pad / strip_cols;
-    if (waves <= 0 || waves > 2048) return false;
     if (out_ktier) *out_ktier = k_tier;
-    if (out_npad) *out_npad = n_pad;
-    if (out_cl) *out_cl = cl;
-    if (out_waves) *out_waves = waves;
+    if (out_npad) *out_npad = g.n_pad;
+    if (out_cl) *out_cl = g.cl;
+    if (out_waves) *out_waves = g.waves;
     return true;
 }
 
 inline void lggpu_blas_zero_gemv_counters(void* cnt_cpu) {
-    uint32_t* cnt_u32 = static_cast<uint32_t*>(cnt_cpu);
-    for (int l = 0; l < 32; ++l) {
-        cnt_u32[320 + l * 8] = 0u;
-    }
+    lggpu::rt::gemv::zero_ticket_counters(cnt_cpu, false);
 }
 
 inline bool lggpu_blas_patch_ab_code(

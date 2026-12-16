@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "blas_internal.h"
 #include "lggpu_rt_gemm.hpp"
+#include "lggpu_rt_gemv.hpp"
 #include "lggpu_rt_sync.hpp"
 
 #include <cmath>
@@ -361,6 +362,54 @@ int main(void) {
             64, 64, 4096, 2048, 0, out.data(), 0, 2u, true, false, false, gops, ring);
         CHECK(ok_gen && gops.flush_calls == 2 && gops.last_k0 == 2048,
               "run_gemm32_prefill k_chunk_min=2048 2-chunk dispatch");
+
+        lggpu::rt::gemv::StripGeom sg{};
+        CHECK(lggpu::rt::gemv::compute_strip_geom(
+                  2048, 1536, 1536, true, 2049, 4, 0, 0, 0, &sg) &&
+                  sg.cl == 2 && sg.n_pad == 2048 && sg.waves == 32 && sg.np == 2048,
+              "gemv::compute_strip_geom q4 boundary 2048->cl=2");
+        CHECK(lggpu::rt::gemv::compute_strip_geom(
+                  2048, 1536, 1536, true, 2048, 4, 0, 0, 0, &sg) &&
+                  sg.cl == 4 && sg.n_pad == 2048 && sg.waves == 16,
+              "gemv::compute_strip_geom u4 boundary 2048->cl=4");
+        CHECK(lggpu::rt::gemv::compute_strip_geom(
+                  128, 1024, 1024, false, 2048, 0, 0, 12, 2048, &sg) &&
+                  sg.cl == 1 && sg.n_pad == 128 && sg.waves == 12 && sg.np == 2048,
+              "gemv::compute_strip_geom non-u4 waves_floor & npad_align");
+
+        std::vector<uint32_t> cnt(600, 0xffffffffu);
+        lggpu::rt::gemv::zero_ticket_counters(cnt.data(), true);
+        CHECK(cnt[0] == 0x0f0f0f0fu && cnt[1] == 0xf0f0f0f0u && cnt[320] == 0u && cnt[320 + 31 * 8] == 0u,
+              "gemv::zero_ticket_counters q4 masks & slots");
+
+        uint8_t ka_stack[64];
+        std::vector<uint8_t> ka_heap;
+        uint8_t* p1 = lggpu::rt::gemv::build_strip_kernarg(
+            32u, ka_stack, sizeof(ka_stack), ka_heap,
+            [](uint8_t* dst, size_t bytes) { dst[0] = 0x5au; return bytes == 32u; });
+        uint8_t* p2 = lggpu::rt::gemv::build_strip_kernarg(
+            128u, ka_stack, sizeof(ka_stack), ka_heap,
+            [](uint8_t* dst, size_t bytes) { dst[100] = 0x3cu; return bytes == 128u; });
+        CHECK(p1 == ka_stack && ka_stack[0] == 0x5au && p2 == ka_heap.data() && ka_heap[100] == 0x3cu,
+              "gemv::build_strip_kernarg stack & heap paths");
+
+        std::vector<int> finished;
+        std::vector<unsigned> used_slots;
+        const bool ok_batch = lggpu::rt::gemv::run_gemv_batch_slots<4, lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>>(
+            5, 2u,
+            [](int64_t, unsigned) {},
+            [&](int64_t, unsigned s, bool use_ring, lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>* r) {
+                used_slots.push_back(s);
+                if (use_ring) r->track_armed(s);
+                return true;
+            },
+            [&](int64_t r, unsigned s) {
+                finished.push_back(static_cast<int>(r * 10 + s));
+            });
+        CHECK(ok_batch && finished.size() == 5 &&
+                  finished[0] == 0 && finished[1] == 11 && finished[2] == 20 &&
+                  finished[3] == 31 && finished[4] == 40 && used_slots.size() == 5,
+              "gemv::run_gemv_batch_slots 5-row 2-slot FIFO");
     }
 
     if (g_failures != 0) {

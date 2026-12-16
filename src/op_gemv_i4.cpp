@@ -254,21 +254,12 @@ bool lggpu_gemv_i4(
     lggpu_prepare_gemv_i4_x(k, k_tier, x, static_cast<float*>(g_gemv_i4.x->cpu));
 
     uint32_t* cnt_u32 = static_cast<uint32_t*>(g_gemv_i4.cnt->cpu);
-    cnt_u32[0] = 0x0f0f0f0fu;
-    cnt_u32[1] = 0xf0f0f0f0u;
-    lggpu_blas_zero_gemv_counters(cnt_u32);
+    lggpu::rt::gemv::zero_ticket_counters(cnt_u32, true);
 
     const uint32_t ka_bytes_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     const size_t ka_bytes = static_cast<size_t>(ka_bytes_hdr) + 16u;
     uint8_t ka_stack[512];
     std::vector<uint8_t> ka_heap;
-    uint8_t* ka = ka_stack;
-    if (ka_bytes <= sizeof(ka_stack)) {
-        std::memset(ka, 0, ka_bytes);
-    } else {
-        ka_heap.assign(ka_bytes, 0);
-        ka = ka_heap.data();
-    }
     const uint64_t ptrs[7] = {
         pk->w_bo->va,
         g_gemv_i4.x->va,
@@ -278,10 +269,13 @@ bool lggpu_gemv_i4(
         static_cast<uint64_t>(np),
         static_cast<uint64_t>(np)};
     const uint32_t items = static_cast<uint32_t>(waves * 32);
-    if (!lggpu_rt_kernel_build_kernarg(
-            img, ptrs, 7u, ka, ka_bytes, items, 1u, 32u)) {
-        return false;
-    }
+    uint8_t* ka = lggpu::rt::gemv::build_strip_kernarg(
+        ka_bytes, ka_stack, sizeof(ka_stack), ka_heap,
+        [&](uint8_t* dst, size_t dst_bytes) {
+            return lggpu_rt_kernel_build_kernarg(
+                img, ptrs, 7u, dst, dst_bytes, items, 1u, 32u);
+        });
+    if (!ka) return false;
 
     return lggpu_blas_run_gemv_and_finish(
         "gemv_i4",

@@ -442,46 +442,24 @@ bool gemv_i8_batch_impl(
         if (!build_slot_ka(s, ka_slots[s])) return false;
     }
 
-    if (slots_used == 1u) {
-        for (int64_t r = 0; r < m; ++r) {
-            prep_row(r, 0u);
-            __sync_synchronize();
+    return lggpu::rt::gemv::run_gemv_batch_slots<LGGPU_RT_RING_SLOTS, lggpu_rt_detail::AsyncRingGuard>(
+        m, slots_used, prep_row,
+        [&](int64_t r, unsigned s, bool use_ring, lggpu_rt_detail::AsyncRingGuard* ring) {
             lggpu_launch_params lp;
             lggpu_blas_init_launch_params(
-                &lp, img, 0u, 512u, ka_slots[0], static_cast<uint32_t>(ka_bytes), items, 32u, true);
-            if (lggpu_rt_launch_run(&lp) != 0) return false;
-            finish_row(r, 0u);
-        }
-        return true;
-    }
-
-    lggpu_rt_detail::AsyncRingGuard ring;
-    if (!ring.acquire()) return false;
-    for (int64_t r = 0; r < m; ++r) {
-        const unsigned s = static_cast<unsigned>(r % slots_used);
-        if (r >= static_cast<int64_t>(slots_used)) {
-            if (!ring.wait_slot(s)) return false;
-            finish_row(r - static_cast<int64_t>(slots_used), s);
-        }
-        prep_row(r, s);
-        __sync_synchronize();
-        lggpu_launch_params lp;
-        lggpu_blas_init_launch_params(
-            &lp, img, s, 512u, ka_slots[s], static_cast<uint32_t>(ka_bytes), items, 32u, true);
-        if (!ring.submit_slot(s, &lp)) {
-            lggpu_rt_log(LGGPU_RT_LOG_ERROR, "lggpu-rt: gemv_i8 batch submit failed (row=%lld/%lld n=%lld k=%lld)\n",
-                         static_cast<long long>(r), static_cast<long long>(m),
-                         static_cast<long long>(n), static_cast<long long>(k));
-            return false;
-        }
-    }
-    const int64_t tail = std::min<int64_t>(m, slots_used);
-    for (int64_t r = m - tail; r < m; ++r) {
-        const unsigned s = static_cast<unsigned>(r % slots_used);
-        if (!ring.wait_slot(s)) return false;
-        finish_row(r, s);
-    }
-    return true;
+                &lp, img, use_ring ? s : 0u, 512u, ka_slots[s], static_cast<uint32_t>(ka_bytes),
+                items, 32u, true);
+            if (!use_ring) return lggpu_rt_launch_run(&lp) == 0;
+            if (!ring->submit_slot(s, &lp)) {
+                lggpu_rt_log(LGGPU_RT_LOG_ERROR,
+                             "lggpu-rt: gemv_i8 batch submit failed (row=%lld/%lld n=%lld k=%lld)\n",
+                             static_cast<long long>(r), static_cast<long long>(m),
+                             static_cast<long long>(n), static_cast<long long>(k));
+                return false;
+            }
+            return true;
+        },
+        finish_row);
 }
 
 } // namespace
