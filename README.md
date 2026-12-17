@@ -177,44 +177,28 @@ path. `LGGPU_VRAM` (default 1), `LGGPU_VRAM_CHUNK_MB` (16..256, default 256) and
 `src/kcd/lggpu_kcd_launch.c`. `LGGPU_KCD_ASYNC` is enabled by presence (conventionally
 `=1`; the value is not parsed), and `lggpu_kcd_async_mode()` reports the cached value.
 
-## Shared KCD layer
+## Shared KCD & Runtime Modules
 
-`src/kcd/` is the single source for the KCD launch layer used by torch and ORT. Those
-consumers compile the two implementation files directly and keep only the two public headers
-(`lggpu_kcd.h`, `lggpu_kcd_launch.h`) in their trees. In the loonggpu-slop workspace,
-`work/tools/lggpu_kcd_header_guard.sh` checks those copies against this tree and is wired
-into the torch `c10` build; it is an integration tool and not part of this directory.
+`lggpu-rt` is the single source for the LG200 KCD launch and runtime support layers used by
+both `pytorch-lg200` and `onnxruntime` (`work/ort131`):
 
-The stream/event module (`src/rt_sync.cpp`) is shared source as well. The torch `c10` build
-compiles it and keeps a guarded copy of `include/lggpu_rt_sync.h` in `c10/lggpu`; the
-consistency check is `work/tools/lggpu_rt_sync_header_guard.sh`.
-
-The per-client memory accounting module (`src/rt_mem.cpp`) follows the same pattern: the
-torch `c10` build compiles it and keeps guarded copies of `include/lggpu_rt_mem.h` and
-`include/lggpu_rt_mem.hpp`; the
-consistency check is `work/tools/lggpu_rt_mem_header_guard.sh`.
-
-The output-BO pool module (`src/rt_outbo.cpp`) depends only on `lggpu_rt_outbo.h`, not on
-runtime internals, so a consumer with its own KCD device can compile it directly and pass
-custom alloc/free callbacks. `src/rt_outbo_default.cpp` is only for consumers that want the
-runtime GTT transport.
-
-The host fallback module (`src/rt_host.cpp`) is compiled by torch's c10 build as well; the
-torch tree keeps a guarded copy of `lggpu_rt_host.h`.
-
-The cache invalidation module (`src/rt_cache.cpp`) is compiled by torch's c10 build as well;
-the torch tree keeps a guarded copy of `lggpu_rt_cache.h`.
-
-The `.lgb` image parser and geometry module (`src/rt_image.cpp`) is compiled directly
-by both torch (`c10`) and ORT (`onnxruntime_providers_lggpu`); torch keeps a guarded copy
-of `lggpu_rt_image.h` checked by `work/tools/lggpu_rt_image_header_guard.sh`.
-
-The shared GTT/VRAM pool module (`src/rt_pool.cpp`) is compiled by torch (`c10`); torch
-keeps a guarded copy of `lggpu_rt_pool.h` checked by `work/tools/lggpu_rt_pool_header_guard.sh`.
-
-The host LSX pack/quantize/dequantize module (`src/pack_lsx.cpp`) is compiled directly
-by torch (`torch_cpu`, `-O3 -mlsx -fno-math-errno`); torch keeps a guarded copy of
-`lggpu_rt_pack.h` checked by `work/tools/lggpu_rt_pack_header_guard.sh`.
+- `src/kcd/` + `src/rt_*.cpp` (`rt_sync`, `rt_mem`, `rt_outbo`, `rt_outbo_default`, `rt_host`,
+  `rt_cache`, `rt_image`, `rt_pool`, `rt_device`, `rt_env`, `rt_runtime`, etc.) build into
+  the shared library `liblggpu_rt.so`.
+- Both `pytorch-lg200` (`c10` / `torch_cpu`) and `work/ort131` (`onnxruntime_providers_lggpu`)
+  include headers directly from `lggpu-rt/include/` and `lggpu-rt/src/kcd/` (zero mirrored
+  header copies in consumer trees) and link `liblggpu_rt.so` dynamically with `$ORIGIN`
+  `DT_RPATH`.
+- In the `loonggpu-slop` workspace, `work/tools/lggpu_rt_single_source_guard.sh` enforces zero
+  mirrored headers/sources and zero stale guard-script references across Torch and ORT.
+- `src/rt_outbo.cpp` depends only on `lggpu_rt_outbo.h`, not on runtime internals, so a
+  consumer with its own KCD device can still supply custom alloc/free callbacks;
+  `src/rt_outbo_default.cpp` binds it to the runtime GTT transport.
+- The host pack/quantize/dequantize archive `liblggpu_pack.a` (`src/pack_lsx.cpp`, linked into
+  `torch_cpu` as a static library, compiled with `-mcmodel=extreme` on LoongArch64) and the
+  `lggpu_blas` GEMV/GEMM helpers guard `<lsxintrin.h>` under `#if defined(__loongarch_sx)` with
+  scalar fallbacks so `lggpu_pack` and `lggpu_blas` build and pass `lggpu_pack_test` on both
+  LSX and non-LSX (`-mno-lsx` / 9A1000 / `x86_64`) hosts.
 
 ## License
 
