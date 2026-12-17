@@ -179,6 +179,28 @@ uint64_t lggpu_rt_image_fnv1a64(const void* data, size_t bytes) {
     return h;
 }
 
+uint64_t lggpu_rt_image_fnv1a64_sampled(
+    const void* data,
+    size_t bytes,
+    size_t window_bytes) {
+    if (!data || bytes == 0 || window_bytes == 0 || bytes <= window_bytes) {
+        return lggpu_rt_image_fnv1a64(data, bytes);
+    }
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    const size_t offs[4] = {0u, bytes / 4u, bytes / 2u, bytes - window_bytes};
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int win = 0; win < 4; ++win) {
+        const size_t off = offs[win];
+        const size_t rem = bytes - off;
+        const size_t len = rem < window_bytes ? rem : window_bytes;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= p[off + i];
+            h *= 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+
 void lggpu_rt_image_patch_slot_karg(
     uint32_t* code_words,
     uint32_t insn_words,

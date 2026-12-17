@@ -62,6 +62,13 @@ LGGPU_RT_HOST_API bool lggpu_rt_host_read_file_into(
     size_t max_bytes,
     size_t* out_bytes);
 
+/* Write `bytes` from `data` to `<path>.<pid>.tmp` and atomically rename onto
+ * `path`, removing the temporary file if any write or close fails. */
+LGGPU_RT_HOST_API bool lggpu_rt_host_write_file_atomic(
+    const char* path,
+    const void* data,
+    size_t bytes);
+
 /* Pure value parsers for environment/config switches.  NULL or empty strings
  * fall back to `default_val` / return false without mutating `*out`. */
 LGGPU_RT_HOST_API bool lggpu_rt_parse_on_unless_zero(

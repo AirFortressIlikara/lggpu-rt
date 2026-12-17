@@ -90,6 +90,13 @@ LGGPU_RT_IMAGE_API uint64_t lggpu_rt_image_fnv1a64(
     const void* data,
     size_t bytes);
 
+/* FNV-1a 64 sampled over 4 windows (0, 1/4, 1/2, tail) when bytes > window_bytes,
+ * or over the full byte span otherwise. */
+LGGPU_RT_IMAGE_API uint64_t lggpu_rt_image_fnv1a64_sampled(
+    const void* data,
+    size_t bytes,
+    size_t window_bytes);
+
 /* Rewrite ABI < 6 hardcoded slot-0 kernarg VAs (0x10800..0x11000) in the code
  * words for the given ring slot's kernarg VA. */
 LGGPU_RT_IMAGE_API void lggpu_rt_image_patch_slot_karg(

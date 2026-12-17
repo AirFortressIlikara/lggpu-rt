@@ -329,6 +329,24 @@ int test_embedded_lookup() {
         std::fprintf(stderr, "FAIL: patch_ab mismatch\n");
         return 1;
     }
+
+    uint8_t sbuf[256]{};
+    for (size_t i = 0; i < sizeof(sbuf); ++i) sbuf[i] = static_cast<uint8_t>(i);
+    if (lggpu_rt_image_fnv1a64_sampled(sbuf, 32u, 64u) != lggpu_rt_image_fnv1a64(sbuf, 32u)) {
+        std::fprintf(stderr, "FAIL: fnv1a64_sampled small span mismatch\n");
+        return 1;
+    }
+    const uint64_t sh0 = lggpu_rt_image_fnv1a64_sampled(sbuf, sizeof(sbuf), 16u);
+    sbuf[100] ^= 1u;  // strictly inside third gap between 16B windows [0..16), [64..80), [128..144), [240..256)
+    const uint64_t sh1 = lggpu_rt_image_fnv1a64_sampled(sbuf, sizeof(sbuf), 16u);
+    sbuf[200] ^= 1u;
+    const uint64_t sh2 = lggpu_rt_image_fnv1a64_sampled(sbuf, sizeof(sbuf), 16u);
+    sbuf[130] ^= 1u;  // inside window [128..144)
+    const uint64_t sh3 = lggpu_rt_image_fnv1a64_sampled(sbuf, sizeof(sbuf), 16u);
+    if (sh0 == 0 || sh0 != sh1 || sh1 != sh2 || sh2 == sh3) {
+        std::fprintf(stderr, "FAIL: fnv1a64_sampled windowing mismatch\n");
+        return 1;
+    }
     return 0;
 }
 

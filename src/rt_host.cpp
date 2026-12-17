@@ -15,7 +15,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <sys/sysinfo.h>
+#include <unistd.h>
 
 #if defined(__GLIBC__) || defined(__ANDROID__)
 #include <malloc.h>
@@ -129,6 +131,24 @@ bool lggpu_rt_host_read_file_into(
     std::fclose(f);
     if (got != n) return false;
     if (out_bytes) *out_bytes = n;
+    return true;
+}
+
+bool lggpu_rt_host_write_file_atomic(
+    const char* path,
+    const void* data,
+    size_t bytes) {
+    if (!path || !*path || (!data && bytes != 0u)) return false;
+    const std::string tmp =
+        std::string(path) + "." + std::to_string(static_cast<long>(::getpid())) + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const size_t written = (bytes > 0u) ? std::fwrite(data, 1, bytes, f) : 0u;
+    const int closed = std::fclose(f);
+    if (written != bytes || closed != 0 || std::rename(tmp.c_str(), path) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
     return true;
 }
 

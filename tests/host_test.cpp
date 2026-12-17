@@ -92,6 +92,18 @@ int main(void) {
         std::remove(tmp_path);
     }
     CHECK(lggpu_rt_host_file_size("/nonexistent_lggpu_host_test_file") == -1, "missing file_size == -1");
+    {
+        const char* apath = "/tmp/lggpu_host_atomic_test.bin";
+        char rbuf[64]{};
+        size_t rgot = 0;
+        CHECK(lggpu_rt_host_write_file_atomic(apath, payload, sizeof(payload)), "write_file_atomic ok");
+        CHECK(lggpu_rt_host_read_file_into(apath, rbuf, sizeof(rbuf), sizeof(payload), &rgot) &&
+                  rgot == sizeof(payload) && std::memcmp(rbuf, payload, sizeof(payload)) == 0,
+              "write_file_atomic roundtrip");
+        std::remove(apath);
+        CHECK(!lggpu_rt_host_write_file_atomic("/nonexistent_dir_xyz/atomic.bin", payload, sizeof(payload)),
+              "write_file_atomic rejects missing parent dir");
+    }
 
     CHECK(lggpu_rt_parse_on_unless_zero(nullptr, false) == false, "parse_on nullptr false");
     CHECK(lggpu_rt_parse_on_unless_zero(nullptr, true) == true, "parse_on nullptr true");
