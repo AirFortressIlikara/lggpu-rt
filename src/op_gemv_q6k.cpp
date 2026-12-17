@@ -3,7 +3,6 @@
 #include "op_gemv_q_common.h"
 #include "op_gemv_q_lsx.h"
 
-#include <lsxintrin.h>
 #include <cstdint>
 #include <cstring>
 
@@ -126,11 +125,11 @@ void quantize_x_q8k_q6k(
     float* __restrict__ xd) {
     for (int64_t sbk = 0; sbk < sbs; ++sbk) {
         const float* xp = x + sbk * 256;
-        const lggpu_rt_detail::lsx_v4f inv_v = lggpu_rt_detail::lsx_q8k_absmax_inv(xp, &xd[sbk]);
+        const lggpu_rt_detail::q8k_scale_t inv_v = lggpu_rt_detail::q8k_absmax_inv(xp, &xd[sbk]);
 
-        auto q16 = [&](const float* p, int32_t* out_sum32) -> __m128i {
+        auto q16 = [&](const float* p, int32_t* out_sum32) -> lggpu_rt_detail::q8k_16 {
             int32_t s = 0;
-            __m128i out = lggpu_rt_detail::lsx_q8k_q16(p, inv_v, &s);
+            const lggpu_rt_detail::q8k_16 out = lggpu_rt_detail::q8k_quant16(p, inv_v, &s);
             *out_sum32 = -32 * s;
             return out;
         };
@@ -138,23 +137,17 @@ void quantize_x_q8k_q6k(
         for (int g = 0; g < 4; ++g) {
             const float* gp = xp + g * 64;
             int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            __m128i b0 = q16(gp + 0, &s0);
-            __m128i b1 = q16(gp + 16, &s1);
-            __m128i b2 = q16(gp + 32, &s2);
-            __m128i b3 = q16(gp + 48, &s3);
+            const lggpu_rt_detail::q8k_16 b0 = q16(gp + 0, &s0);
+            const lggpu_rt_detail::q8k_16 b1 = q16(gp + 16, &s1);
+            const lggpu_rt_detail::q8k_16 b2 = q16(gp + 32, &s2);
+            const lggpu_rt_detail::q8k_16 b3 = q16(gp + 48, &s3);
 
             int32_t* xs = xsum16 + sbk * 16 + g * 4;
             xs[0] = s0; xs[1] = s1; xs[2] = s2; xs[3] = s3;
 
             const size_t bi = static_cast<size_t>(sbk) * 32u + static_cast<size_t>(g) * 8u;
-            __m128i p01_lo = __lsx_vilvl_w(b1, b0);
-            __m128i p01_hi = __lsx_vilvh_w(b1, b0);
-            __m128i p23_lo = __lsx_vilvl_w(b3, b2);
-            __m128i p23_hi = __lsx_vilvh_w(b3, b2);
-            std::memcpy(&xq64[bi + 0], &p01_lo, 16);
-            std::memcpy(&xq64[bi + 2], &p01_hi, 16);
-            std::memcpy(&xq64[bi + 4], &p23_lo, 16);
-            std::memcpy(&xq64[bi + 6], &p23_hi, 16);
+            lggpu_rt_detail::q8k_pack_interleaved_pair(b0, b1, &xq64[bi + 0]);
+            lggpu_rt_detail::q8k_pack_interleaved_pair(b2, b3, &xq64[bi + 4]);
         }
     }
 }

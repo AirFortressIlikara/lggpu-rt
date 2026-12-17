@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "lggpu_rt_pack.h"
 
+#if defined(__loongarch_sx)
 #include <lsxintrin.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,7 @@ inline void lsx_scan_row_amax_sabs(
     int64_t k,
     float* out_amax,
     float* out_sabs) {
+#if defined(__loongarch_sx)
     constexpr v4i kAbsMask = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
     v4f vmax0 = {0.f, 0.f, 0.f, 0.f};
     v4f vmax1 = {0.f, 0.f, 0.f, 0.f};
@@ -60,6 +63,11 @@ inline void lsx_scan_row_amax_sabs(
         reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(vmax1)));
     float amax = std::max(std::max(vm[0], vm[1]), std::max(vm[2], vm[3]));
     float sabs = hsum4(vsum0 + vsum1);
+#else
+    float amax = 0.0f;
+    float sabs = 0.0f;
+    int64_t j = 0;
+#endif
     for (; j < k; ++j) {
         float v = std::fabs(xr[j]);
         sabs += v;
@@ -76,10 +84,11 @@ inline float lsx_quant_row_with_amax(
     float amax) {
     const float sc = (amax > 1e-8f ? amax : 1e-8f) / 127.0f;
     const float inv = 1.0f / sc;
+    int64_t qj = 0;
+#if defined(__loongarch_sx)
     const v4f inv_v = {inv, inv, inv, inv};
     constexpr v4i kMin127 = {-127, -127, -127, -127};
     constexpr v4i kMax127 = {127, 127, 127, 127};
-    int64_t qj = 0;
     for (; qj + 16 <= k; qj += 16) {
         auto q4 = [&](int64_t off) -> __m128i {
             v4f v = load_u4(xr + off);
@@ -97,6 +106,7 @@ inline float lsx_quant_row_with_amax(
         __m128i b = __lsx_vpickev_b(h1, h0);
         __lsx_vst(b, qr + qj, 0);
     }
+#endif
     for (; qj < k; ++qj) {
         int v = static_cast<int>(std::lrintf(xr[qj] * inv));
         if (v > 127) v = 127;
@@ -122,6 +132,7 @@ inline void lsx_transpose_4x16_store(
     const void* src2,
     const void* src3,
     int32_t* dst) {
+#if defined(__loongarch_sx)
     const __m128i r0 = __lsx_vld(src0, 0);
     const __m128i r1 = __lsx_vld(src1, 0);
     const __m128i r2 = __lsx_vld(src2, 0);
@@ -134,6 +145,19 @@ inline void lsx_transpose_4x16_store(
     __lsx_vst(__lsx_vilvh_d(t2, t0), dst + 4, 0);
     __lsx_vst(__lsx_vilvl_d(t3, t1), dst + 8, 0);
     __lsx_vst(__lsx_vilvh_d(t3, t1), dst + 12, 0);
+#else
+    int32_t r0[4], r1[4], r2[4], r3[4];
+    std::memcpy(r0, src0, 16);
+    std::memcpy(r1, src1, 16);
+    std::memcpy(r2, src2, 16);
+    std::memcpy(r3, src3, 16);
+    for (int c = 0; c < 4; ++c) {
+        dst[c * 4 + 0] = r0[c];
+        dst[c * 4 + 1] = r1[c];
+        dst[c * 4 + 2] = r2[c];
+        dst[c * 4 + 3] = r3[c];
+    }
+#endif
 }
 
 } // namespace
@@ -523,7 +547,9 @@ void lggpu_pack_gemv_i8_u4(
     int64_t k_tier,
     uint8_t* dst) {
     const int64_t blocks = k_tier / 32;
+#if defined(__loongarch_sx)
     const __m128i xor80 = __lsx_vreplgr2vr_b(static_cast<int>(0x80u));
+#endif
 #ifdef _OPENMP
 #pragma omp parallel if (blocks >= 16 && n >= 256)
 #endif
@@ -539,8 +565,18 @@ void lggpu_pack_gemv_i8_u4(
                     for (int64_t col = 0; col < n; ++col) {
                         const uint8_t* src = reinterpret_cast<const uint8_t*>(w_nk + col * k + k_off);
                         uint8_t* d = stage.data() + static_cast<size_t>(col) * 16u;
+#if defined(__loongarch_sx)
                         const __m128i v = __lsx_vld(src, 0);
                         __lsx_vst(__lsx_vxor_v(v, xor80), d, 0);
+#else
+                        uint64_t lo, hi;
+                        std::memcpy(&lo, src, 8);
+                        std::memcpy(&hi, src + 8, 8);
+                        lo ^= 0x8080808080808080ull;
+                        hi ^= 0x8080808080808080ull;
+                        std::memcpy(d, &lo, 8);
+                        std::memcpy(d + 8, &hi, 8);
+#endif
                     }
                 } else if (k_off < k) {
                     const size_t rem = static_cast<size_t>(k - k_off);
@@ -597,7 +633,9 @@ void lggpu_pack_gemv_i4_q4(
     float* s_dst) {
     const int64_t blocks = k_tier / 32;
     const int64_t row_bytes = k / 2;
+#if defined(__loongarch_sx)
     const __m128i xor88 = __lsx_vreplgr2vr_b(static_cast<int>(0x88u));
+#endif
 #ifdef _OPENMP
 #pragma omp parallel if (blocks >= 16 && n >= 256)
 #endif
@@ -612,8 +650,18 @@ void lggpu_pack_gemv_i4_q4(
                 for (int64_t col = 0; col < n; ++col) {
                     const uint8_t* src = w_q4 + col * row_bytes + byte_off;
                     uint8_t* d = w_stage.data() + static_cast<size_t>(col) * 16u;
+#if defined(__loongarch_sx)
                     const __m128i v = __lsx_vld(src, 0);
                     __lsx_vst(__lsx_vxor_v(v, xor88), d, 0);
+#else
+                    uint64_t lo, hi;
+                    std::memcpy(&lo, src, 8);
+                    std::memcpy(&hi, src + 8, 8);
+                    lo ^= 0x8888888888888888ull;
+                    hi ^= 0x8888888888888888ull;
+                    std::memcpy(d, &lo, 8);
+                    std::memcpy(d + 8, &hi, 8);
+#endif
                 }
             } else if (byte_off < row_bytes) {
                 const size_t rem = static_cast<size_t>(row_bytes - byte_off);

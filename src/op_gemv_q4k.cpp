@@ -3,7 +3,6 @@
 #include "op_gemv_q_common.h"
 #include "op_gemv_q_lsx.h"
 
-#include <lsxintrin.h>
 #include <cstdint>
 #include <cstring>
 
@@ -143,20 +142,17 @@ void quantize_x_q8k_q4k(
     float* __restrict__ xd) {
     for (int64_t sbk = 0; sbk < sbs; ++sbk) {
         const float* xp = x + sbk * 256;
-        const lggpu_rt_detail::lsx_v4f inv_v = lggpu_rt_detail::lsx_q8k_absmax_inv(xp, &xd[sbk]);
+        const lggpu_rt_detail::q8k_scale_t inv_v = lggpu_rt_detail::q8k_absmax_inv(xp, &xd[sbk]);
 
         for (int s = 0; s < 8; ++s) {
             const float* sp = xp + s * 32;
             int32_t sum_lo = 0, sum_hi = 0;
-            __m128i blo = lggpu_rt_detail::lsx_q8k_q16(sp, inv_v, &sum_lo);
-            __m128i bhi = lggpu_rt_detail::lsx_q8k_q16(sp + 16, inv_v, &sum_hi);
+            const lggpu_rt_detail::q8k_16 blo = lggpu_rt_detail::q8k_quant16(sp, inv_v, &sum_lo);
+            const lggpu_rt_detail::q8k_16 bhi = lggpu_rt_detail::q8k_quant16(sp + 16, inv_v, &sum_hi);
             xsum[sbk * 8 + s] = sum_lo + sum_hi;
 
             // Interleave 32-bit words of blo (k4=0..3 lo) and bhi (k4=0..3 hi) into ulong[4]
-            __m128i p01 = __lsx_vilvl_w(bhi, blo);
-            __m128i p23 = __lsx_vilvh_w(bhi, blo);
-            std::memcpy(&xq64[sbk * 32 + s * 4 + 0], &p01, 16);
-            std::memcpy(&xq64[sbk * 32 + s * 4 + 2], &p23, 16);
+            lggpu_rt_detail::q8k_pack_interleaved_pair(blo, bhi, &xq64[sbk * 32 + s * 4]);
         }
     }
 }

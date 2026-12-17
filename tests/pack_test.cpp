@@ -71,6 +71,29 @@ void test_pack_b_and_gemv_u4() {
     }
     lggpu_pack_b_kn_i8(w_kn.data(), 0, 32, 32, 32, 0, 32, 2, packed_b_kn.data());
     CHECK(packed_b_nk == packed_b_kn, "pack_b_nk_i8 == pack_b_kn_i8 on transpose");
+
+    std::vector<int8_t> a_mk(32 * 32, 0);
+    for (int r = 0; r < 32; ++r) {
+        for (int c = 0; c < 32; ++c) {
+            a_mk[r * 32 + c] = static_cast<int8_t>((r * 3 + c) % 11 - 5);
+        }
+    }
+    std::vector<int32_t> packed_a(2 * 128, -1);
+    lggpu_pack_a_i8(a_mk.data(), 32, 32, 32, 0, 32, 2, packed_a.data());
+    /* Transpose property: pack_a(A) == pack_b_nk(A_T) when A is MxK and W is NxK with M=N=32 */
+    std::vector<int32_t> packed_b_of_a(2 * 128, -1);
+    lggpu_pack_b_nk_i8(a_mk.data(), 0, 32, 32, 32, 0, 32, 2, packed_b_of_a.data());
+    CHECK(packed_a == packed_b_of_a, "pack_a_i8 matches pack_b_nk_i8 on transpose-4x16");
+
+    std::vector<uint8_t> q4_in(32 * 16);
+    for (size_t i = 0; i < q4_in.size(); ++i) q4_in[i] = static_cast<uint8_t>((i * 29 + 7) & 0xffu);
+    std::vector<float> q4_sc(32, 0.25f);
+    std::vector<uint8_t> q4_packed(32 * 16, 0);
+    std::vector<float> q4_sc_out(32, 0.0f);
+    lggpu_pack_gemv_i4_q4(q4_in.data(), q4_sc.data(), 32, 32, 32, 32, q4_packed.data(), q4_sc_out.data());
+    CHECK(q4_packed[0] == static_cast<uint8_t>(q4_in[0] ^ 0x88u) &&
+          q4_packed[16 * 32 - 1] == static_cast<uint8_t>(q4_in[16 * 32 - 1] ^ 0x88u),
+          "pack_gemv_i4_q4 xor 0x88");
 }
 
 void test_nchw_and_w4_helpers() {

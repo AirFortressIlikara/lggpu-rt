@@ -15,8 +15,6 @@
 #include <string>
 #include <vector>
 
-#include <lsxintrin.h>
-
 namespace {
 
 void invalidate_gemm_i8_cb(const void* cpu_lo, size_t size, void*);
