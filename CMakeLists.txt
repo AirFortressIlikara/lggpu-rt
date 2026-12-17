@@ -64,7 +64,6 @@ set(LGGPU_RT_SOURCES
 )
 
 set(LGGPU_BLAS_SOURCES
-    src/pack_lsx.cpp
     src/op_gemv_i8.cpp
     src/op_gemv_i4.cpp
     src/op_gemv_q4k.cpp
@@ -72,6 +71,21 @@ set(LGGPU_BLAS_SOURCES
     src/op_gemm_i8.cpp
     src/op_gemm_f32.cpp
 )
+
+add_library(lggpu_pack STATIC src/pack_lsx.cpp)
+target_include_directories(lggpu_pack
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
+    target_compile_options(lggpu_pack PRIVATE -O3 -mlsx -fno-math-errno -mcmodel=extreme)
+else()
+    target_compile_options(lggpu_pack PRIVATE -O3 -fno-math-errno)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(lggpu_pack PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 add_library(lggpu_rt STATIC ${LGGPU_RT_SOURCES})
 target_include_directories(lggpu_rt
@@ -92,7 +106,7 @@ target_include_directories(lggpu_blas
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(lggpu_blas PUBLIC lggpu_rt)
+target_link_libraries(lggpu_blas PUBLIC lggpu_rt PRIVATE lggpu_pack)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(lggpu_blas PRIVATE OpenMP::OpenMP_CXX)
 endif()
@@ -117,7 +131,7 @@ if(LGGPU_RT_BUILD_SHARED)
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
-    target_link_libraries(lggpu_blas_shared PUBLIC lggpu_rt_shared)
+    target_link_libraries(lggpu_blas_shared PUBLIC lggpu_rt_shared PRIVATE lggpu_pack)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(lggpu_blas_shared PRIVATE OpenMP::OpenMP_CXX)
     endif()
@@ -193,7 +207,7 @@ if(LGGPU_RT_BUILD_TESTS)
 endif()
 
 include(GNUInstallDirs)
-install(TARGETS lggpu_rt lggpu_blas
+install(TARGETS lggpu_rt lggpu_blas lggpu_pack
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 if(LGGPU_RT_BUILD_SHARED)
     install(TARGETS lggpu_rt_shared lggpu_blas_shared
