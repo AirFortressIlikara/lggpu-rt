@@ -294,29 +294,51 @@ inline void writeback_fgemm32_tile(
     int64_t n_pad,
     float* __restrict__ c_dst,
     int64_t ldc,
-    bool accumulate) {
-    if (!accumulate && nc == n_pad && ldc == nc) {
+    bool accumulate,
+    const float* __restrict__ bias_row = nullptr) {
+    if (!accumulate && bias_row == nullptr && nc == n_pad && ldc == nc) {
         std::memcpy(c_dst, c_src, static_cast<size_t>(m) * static_cast<size_t>(nc) * 4u);
         return;
     }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (m * nc >= 16384)
+#pragma omp parallel for schedule(static) if (m * nc >= 32768)
 #endif
     for (int64_t r = 0; r < m; ++r) {
         const float* sr = c_src + r * n_pad;
         float* dr = c_dst + r * ldc;
         if (!accumulate) {
-            std::memcpy(dr, sr, static_cast<size_t>(nc) * 4u);
+            if (bias_row == nullptr) {
+                std::memcpy(dr, sr, static_cast<size_t>(nc) * 4u);
+            } else {
+                int64_t col = 0;
+#if defined(__loongarch_sx)
+                for (; col + 4 <= nc; col += 4) {
+                    const __m128 vs = reinterpret_cast<__m128>(__lsx_vld(sr + col, 0));
+                    const __m128 vb = reinterpret_cast<__m128>(__lsx_vld(bias_row + col, 0));
+                    __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfadd_s(vs, vb)), dr + col, 0);
+                }
+#endif
+                for (; col < nc; ++col) dr[col] = sr[col] + bias_row[col];
+            }
         } else {
             int64_t col = 0;
 #if defined(__loongarch_sx)
             for (; col + 4 <= nc; col += 4) {
                 const __m128 vd = reinterpret_cast<__m128>(__lsx_vld(dr + col, 0));
                 const __m128 vs = reinterpret_cast<__m128>(__lsx_vld(sr + col, 0));
-                __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfadd_s(vd, vs)), dr + col, 0);
+                __m128 sum = __lsx_vfadd_s(vd, vs);
+                if (bias_row != nullptr) {
+                    const __m128 vb = reinterpret_cast<__m128>(__lsx_vld(bias_row + col, 0));
+                    sum = __lsx_vfadd_s(sum, vb);
+                }
+                __lsx_vst(reinterpret_cast<__m128i>(sum), dr + col, 0);
             }
 #endif
-            for (; col < nc; ++col) dr[col] += sr[col];
+            if (bias_row == nullptr) {
+                for (; col < nc; ++col) dr[col] += sr[col];
+            } else {
+                for (; col < nc; ++col) dr[col] += sr[col] + bias_row[col];
+            }
         }
     }
 }
@@ -329,7 +351,8 @@ inline bool run_fgemm32_tiled_host_accum(
     float* out_base,
     PrepBFn&& prep_b,
     LaunchTileFn&& launch_tile,
-    AddInplaceFn&& add_inplace) {
+    AddInplaceFn&& add_inplace,
+    const float* __restrict__ bias_row = nullptr) {
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t rows32 = m_pad / 32;
     if (rows32 <= 0 || rows32 > 1024) return false;
@@ -363,12 +386,9 @@ inline bool run_fgemm32_tiled_host_accum(
         }
         if (need_stage) {
             const float* src_c = multi_k ? acc.data() : tmp.data();
-            for (int64_t r = 0; r < m; ++r) {
-                std::memcpy(
-                    out_base + r * n + n0,
-                    src_c + r * nc,
-                    static_cast<size_t>(nc) * 4u);
-            }
+            writeback_fgemm32_tile(
+                src_c, m, nc, nc, out_base + n0, n, false,
+                bias_row != nullptr ? (bias_row + n0) : nullptr);
         }
     }
     return true;
