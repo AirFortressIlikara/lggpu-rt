@@ -35,7 +35,13 @@ struct PendingFGemmTile {
 };
 
 bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
-    return lggpu_blas_ensure_bo(bo, have, want, 0u, nullptr, nullptr);
+    const lggpu_bo* prev = *bo;
+    const size_t prev_have = *have;
+    if (!lggpu_blas_ensure_bo(bo, have, want, 0u, nullptr, nullptr)) return false;
+    if (*bo != prev || *have > prev_have) {
+        std::memset((*bo)->cpu, 0, *have);
+    }
+    return true;
 }
 
 void writeback_fgemm32_slot(unsigned slot, PendingFGemmTile* pending) {
@@ -96,15 +102,26 @@ bool launch_fgemm32_tile_async(
         return false;
     }
 
-    std::memset(g_f32.a[slot]->cpu, 0, a_bytes);
-    std::memset(g_f32.b[slot]->cpu, 0, b_bytes);
-    std::memset(g_f32.c[slot]->cpu, 0, c_bytes);
     std::memset(g_f32.tickets[slot]->cpu, 0, t_bytes);
 
+    float* a_dst = static_cast<float*>(g_f32.a[slot]->cpu);
+    float* b_dst = static_cast<float*>(g_f32.b[slot]->cpu);
     lggpu::rt::gemm::pack_fgemm32_a_k_major(
-        a, m, m_pad, kc, lda, static_cast<float*>(g_f32.a[slot]->cpu));
+        a, m, m_pad, kc, lda, a_dst);
+    if (kmax > kc) {
+        std::memset(
+            a_dst + static_cast<size_t>(kc) * static_cast<size_t>(m_pad),
+            0,
+            static_cast<size_t>(kmax - kc) * static_cast<size_t>(m_pad) * 4u);
+    }
     lggpu::rt::gemm::pack_fgemm32_b(
-        b, kc, nc, n_pad, ldb, b_trans_nk, static_cast<float*>(g_f32.b[slot]->cpu));
+        b, kc, nc, n_pad, ldb, b_trans_nk, b_dst);
+    if (kmax > kc) {
+        std::memset(
+            b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad),
+            0,
+            static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad) * 4u);
+    }
 
     const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     std::vector<uint8_t> ka(ka_hdr + 16u, 0);
