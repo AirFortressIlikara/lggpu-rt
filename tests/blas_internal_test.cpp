@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "blas_internal.h"
+#include "lggpu_rt_cache.hpp"
 #include "lggpu_rt_gemm.hpp"
 #include "lggpu_rt_gemv.hpp"
 #include "lggpu_rt_sync.hpp"
@@ -410,6 +411,119 @@ int main(void) {
                   finished[0] == 0 && finished[1] == 11 && finished[2] == 20 &&
                   finished[3] == 31 && finished[4] == 40 && used_slots.size() == 5,
               "gemv::run_gemv_batch_slots 5-row 2-slot FIFO");
+
+        CHECK(lggpu::rt::gemv::pick_v12_tier(0) == 0 &&
+                  lggpu::rt::gemv::pick_v12_tier(512) == 1024 &&
+                  lggpu::rt::gemv::pick_v12_tier(1536) == 1536 &&
+                  lggpu::rt::gemv::pick_v12_tier(18945) == 0,
+              "gemv::pick_v12_tier boundaries");
+        CHECK(lggpu::rt::gemv::pick_v13_tier(512) == 512 &&
+                  lggpu::rt::gemv::pick_v13_tier(1536) == 1536 &&
+                  lggpu::rt::gemv::pick_v13_tier(500) == 0 &&
+                  lggpu::rt::gemv::pick_v13_tier(18945) == 0,
+              "gemv::pick_v13_tier boundaries and k%128");
+        CHECK(lggpu::rt::gemv::i8_pad_cost_acceptable(1024, 1536, 1536) &&
+                  !lggpu::rt::gemv::i8_pad_cost_acceptable(1024, 16, 1024) &&
+                  lggpu::rt::gemv::i8_pad_cost_acceptable(1024, 1000, 1024),
+              "gemv::i8_pad_cost_acceptable");
+        CHECK(lggpu::rt::gemv::i4_preferred_macs(1024, 512) &&
+                  !lggpu::rt::gemv::i4_preferred_macs(512, 512) &&
+                  !lggpu::rt::gemv::i4_preferred_macs(1024, 500),
+              "gemv::i4_preferred_macs");
+
+        char nbuf[64];
+        lggpu::rt::gemv::format_v12_image_name(nbuf, sizeof(nbuf), 1536, 2);
+        CHECK(std::strcmp(nbuf, "gemv_i8_f32_v12_k1536_c2.lgb") == 0, "format_v12_image_name");
+        lggpu::rt::gemv::format_v13_image_name(nbuf, sizeof(nbuf), 2048, 4);
+        CHECK(std::strcmp(nbuf, "gemv_i4_f32_v13_k2048_c4.lgb") == 0, "format_v13_image_name");
+
+        CHECK(!lggpu::rt::gemm::fp32_gemm_cost_preferred(64, 64, 64) &&
+                  lggpu::rt::gemm::fp32_gemm_cost_preferred(256, 1024, 256) &&
+                  lggpu::rt::gemm::fp32_gemm_cost_preferred(1024, 1024, 1024),
+              "gemm::fp32_gemm_cost_preferred");
+        lggpu::rt::gemm::format_gemm32_i32_image_name(nbuf, sizeof(nbuf), 112);
+        CHECK(std::strcmp(nbuf, "gemm32_1024.lgb") == 0, "format_gemm32_i32_image_name 112");
+        lggpu::rt::gemm::format_gemm32_i32_image_name(nbuf, sizeof(nbuf), 64);
+        CHECK(std::strcmp(nbuf, "gemm32_k64.lgb") == 0, "format_gemm32_i32_image_name 64");
+        CHECK(!lggpu::rt::gemm::format_gemm32_f32_image_name(nbuf, sizeof(nbuf), 144) &&
+                  lggpu::rt::gemm::format_gemm32_f32_image_name(nbuf, sizeof(nbuf), 96) &&
+                  std::strcmp(nbuf, "gemm32_f32_k96.lgb") == 0,
+              "format_gemm32_f32_image_name");
+        int kb_fb = 64;
+        const int picked_fb = lggpu::rt::gemm::resolve_gemm32_i32_with_fallback(
+            &kb_fb, [](int kb) { return (kb == 112) ? 112 : 0; });
+        CHECK(kb_fb == 112 && picked_fb == 112, "resolve_gemm32_i32_with_fallback");
+
+        /* BTileI8Cache & BTileQ4Cache shared cache template checks */
+        lggpu::rt::cache::BTileI8Cache<int> i8_cache;
+        int next_bo = 1;
+        int dropped_bos = 0;
+        int synced_evicts = 0;
+        int8_t dummy_w1 = 0, dummy_w2 = 0;
+        /* nc_pad=32, kb_stride=1 => want = 1 * 1 * 512 = 512 bytes each; cap=512 */
+        int b1 = i8_cache.get_or_insert(
+            &dummy_w1, 0, 32, 32, 16, 0, 16, 1,
+            [](size_t) { return size_t(512); },
+            [&](size_t) { return next_bo++; },
+            [](int) {},
+            [&](auto&) { ++dropped_bos; },
+            [&]() { ++synced_evicts; });
+        int b1_hit = i8_cache.get_or_insert(
+            &dummy_w1, 0, 32, 32, 16, 0, 16, 1,
+            [](size_t) { return size_t(512); },
+            [&](size_t) { return next_bo++; },
+            [](int) {},
+            [&](auto&) { ++dropped_bos; },
+            [&]() { ++synced_evicts; });
+        int b2 = i8_cache.get_or_insert(
+            &dummy_w2, 0, 32, 32, 16, 0, 16, 1,
+            [](size_t) { return size_t(512); },
+            [&](size_t) { return next_bo++; },
+            [](int) {},
+            [&](auto&) { ++dropped_bos; },
+            [&]() { ++synced_evicts; });
+        CHECK(b1 == 1 && b1_hit == 1 && b2 == 2 && dropped_bos == 1 && synced_evicts == 1 &&
+                  i8_cache.total_bytes == 512 && i8_cache.entries.size() == 1,
+              "BTileI8Cache hit & LRU evict");
+        const uintptr_t w2_addr = reinterpret_cast<uintptr_t>(&dummy_w2);
+        i8_cache.invalidate_range(w2_addr, w2_addr + 1, [&](auto&) { ++dropped_bos; });
+        CHECK(dropped_bos == 2 && i8_cache.entries.empty() && i8_cache.total_bytes == 0,
+              "BTileI8Cache invalidate_range");
+
+        lggpu::rt::cache::BTileQ4Cache<int> q4_cache;
+        uint8_t dummy_q4 = 0;
+        float dummy_sc = 1.0f;
+        const auto* q_first = q4_cache.get_or_insert(
+            &dummy_q4, &dummy_sc, 128, 0, 24, 32, 128, 0, 128, 1,
+            true, true,
+            [](size_t) { return size_t(1024); },
+            [&](size_t) { return next_bo++; },
+            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [&](auto&) { ++dropped_bos; },
+            [&]() {});
+        const auto* q_second = q4_cache.get_or_insert(
+            &dummy_q4, &dummy_sc, 128, 0, 24, 32, 128, 0, 128, 1,
+            true, true,
+            [](size_t) { return size_t(1024); },
+            [&](size_t) { return next_bo++; },
+            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [&](auto&) { ++dropped_bos; },
+            [&]() {});
+        const auto* q_third = q4_cache.get_or_insert(
+            &dummy_q4, &dummy_sc, 128, 0, 24, 32, 128, 0, 128, 1,
+            true, true,
+            [](size_t) { return size_t(1024); },
+            [&](size_t) { return next_bo++; },
+            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [&](auto&) { ++dropped_bos; },
+            [&]() {});
+        CHECK(q_first == nullptr && q_second != nullptr && q_third == q_second &&
+                  q_second->w_sc.size() == 24 && q_second->w_sc[0] == 0.5f,
+              "BTileQ4Cache promote_on_second_sight & hit");
+        const uintptr_t q4_addr = reinterpret_cast<uintptr_t>(&dummy_q4);
+        q4_cache.invalidate_range(q4_addr, q4_addr + 1, [&](auto&) { ++dropped_bos; });
+        CHECK(q4_cache.entries.empty() && q4_cache.seen.empty() && dropped_bos == 3,
+              "BTileQ4Cache invalidate_range clears entries & seen");
     }
 
     if (g_failures != 0) {

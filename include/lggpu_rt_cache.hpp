@@ -8,6 +8,9 @@
  */
 
 #include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lggpu {
@@ -156,6 +159,244 @@ inline void clear_entries(
     entries.clear();
     total_bytes = 0;
 }
+
+template <typename Handle>
+struct BTileI8Entry {
+    const int8_t* w = nullptr;
+    int64_t n_off = 0, nc_real = 0, nc_pad = 0;
+    int64_t k_src = 0, k_off = 0, kc = 0;
+    int kb_stride = 112;
+    Handle bo{};
+    size_t bytes = 0;
+    uint64_t stamp = 0;
+};
+
+template <typename Handle>
+struct BTileQ4Entry {
+    const uint8_t* w = nullptr;
+    const float* s = nullptr;
+    int64_t group_size = 0;
+    int64_t n_off = 0, nc_real = 0, nc_pad = 0;
+    int64_t k_src = 0, k_off = 0, kc = 0;
+    int kb_stride = 112;
+    Handle bo{};
+    std::vector<float> w_sc;
+    size_t bytes = 0;
+    uint64_t stamp = 0;
+};
+
+template <typename Handle>
+struct BTileI8Cache {
+    std::vector<BTileI8Entry<Handle>> entries;
+    size_t total_bytes = 0;
+    uint64_t clock = 0;
+
+    template <
+        typename CapFn,
+        typename AllocFn,
+        typename PackFn,
+        typename DropFn,
+        typename BeforeEvictFn>
+    Handle get_or_insert(
+        const int8_t* key,
+        int64_t n_off,
+        int64_t nc_real,
+        int64_t nc_pad,
+        int64_t k_src,
+        int64_t k_off,
+        int64_t kc,
+        int kb_stride,
+        CapFn&& cap_fn,
+        AllocFn&& alloc_fn,
+        PackFn&& pack_fn,
+        DropFn&& drop_fn,
+        BeforeEvictFn&& before_evict) {
+        for (auto& e : entries) {
+            if (e.w == key && e.n_off == n_off && e.nc_real == nc_real &&
+                e.nc_pad == nc_pad && e.k_src == k_src && e.k_off == k_off &&
+                e.kc == kc && e.kb_stride == kb_stride) {
+                e.stamp = ++clock;
+                return e.bo;
+            }
+        }
+        const size_t want =
+            static_cast<size_t>(nc_pad / 32) * static_cast<size_t>(kb_stride) * 128u * 4u;
+        const size_t cap = cap_fn(total_bytes);
+        evict_lru_to_fit(
+            entries,
+            total_bytes,
+            cap,
+            want,
+            [](const BTileI8Entry<Handle>& e) { return e.stamp; },
+            [](const BTileI8Entry<Handle>& e) { return e.bytes; },
+            drop_fn,
+            before_evict);
+        Handle bo = alloc_fn(want);
+        if (!bo) return Handle{};
+        pack_fn(bo);
+        entries.push_back(BTileI8Entry<Handle>{
+            key, n_off, nc_real, nc_pad, k_src, k_off, kc, kb_stride, bo, want, ++clock});
+        total_bytes += want;
+        return bo;
+    }
+
+    template <typename DropFn>
+    void invalidate_range(uintptr_t lo, uintptr_t hi, DropFn&& drop_fn) {
+        invalidate_entries(
+            entries,
+            total_bytes,
+            [](const BTileI8Entry<Handle>& e) { return e.bytes; },
+            [lo, hi](const BTileI8Entry<Handle>& e) {
+                const uintptr_t p = reinterpret_cast<uintptr_t>(e.w);
+                return p >= lo && p < hi;
+            },
+            drop_fn);
+    }
+
+    template <typename DropFn, typename BeforeEvictFn>
+    size_t trim(size_t target_bytes, DropFn&& drop_fn, BeforeEvictFn&& before_evict) {
+        return trim_lru(
+            entries,
+            total_bytes,
+            target_bytes,
+            [](const BTileI8Entry<Handle>& e) { return e.stamp; },
+            [](const BTileI8Entry<Handle>& e) { return e.bytes; },
+            drop_fn,
+            before_evict);
+    }
+
+    template <typename DropFn>
+    void clear(DropFn&& drop_fn) {
+        clear_entries(entries, total_bytes, drop_fn);
+    }
+};
+
+template <typename Handle>
+struct BTileQ4Cache {
+    std::vector<BTileQ4Entry<Handle>> entries;
+    size_t total_bytes = 0;
+    uint64_t clock = 0;
+    std::unordered_map<const uint8_t*, uint64_t> seen;
+    static constexpr size_t kSeenCap = 4096;
+
+    template <
+        typename CapFn,
+        typename AllocFn,
+        typename PackFn,
+        typename DropFn,
+        typename BeforeEvictFn>
+    const BTileQ4Entry<Handle>* get_or_insert(
+        const uint8_t* w,
+        const float* s,
+        int64_t group_size,
+        int64_t n_off,
+        int64_t nc_real,
+        int64_t nc_pad,
+        int64_t k_src,
+        int64_t k_off,
+        int64_t kc,
+        int kb_stride,
+        bool promote_on_second_sight,
+        bool reject_over_cap,
+        CapFn&& cap_fn,
+        AllocFn&& alloc_fn,
+        PackFn&& pack_fn,
+        DropFn&& drop_fn,
+        BeforeEvictFn&& before_evict) {
+        for (auto& e : entries) {
+            if (e.w == w && e.s == s && e.group_size == group_size &&
+                e.n_off == n_off && e.nc_real == nc_real && e.nc_pad == nc_pad &&
+                e.k_src == k_src && e.k_off == k_off && e.kc == kc &&
+                e.kb_stride == kb_stride) {
+                e.stamp = ++clock;
+                return &e;
+            }
+        }
+        const size_t want =
+            static_cast<size_t>(nc_pad / 32) * static_cast<size_t>(kb_stride) * 128u * 4u;
+        const size_t cap = cap_fn(total_bytes);
+        if (reject_over_cap && (cap == 0 || want > cap)) return nullptr;
+        if (promote_on_second_sight) {
+            auto it = seen.find(w);
+            if (it == seen.end()) {
+                if (seen.size() >= kSeenCap) seen.clear();
+                seen.emplace(w, ++clock);
+                return nullptr;
+            }
+            it->second = ++clock;
+        }
+        evict_lru_to_fit(
+            entries,
+            total_bytes,
+            cap,
+            want,
+            [](const BTileQ4Entry<Handle>& e) { return e.stamp; },
+            [](const BTileQ4Entry<Handle>& e) { return e.bytes; },
+            drop_fn,
+            before_evict);
+        Handle bo = alloc_fn(want);
+        if (!bo) return nullptr;
+        BTileQ4Entry<Handle> e{};
+        e.w = w;
+        e.s = s;
+        e.group_size = group_size;
+        e.n_off = n_off;
+        e.nc_real = nc_real;
+        e.nc_pad = nc_pad;
+        e.k_src = k_src;
+        e.k_off = k_off;
+        e.kc = kc;
+        e.kb_stride = kb_stride;
+        e.bo = bo;
+        e.bytes = want;
+        e.w_sc.resize(static_cast<size_t>(nc_real));
+        pack_fn(bo, e.w_sc.data());
+        e.stamp = ++clock;
+        total_bytes += want;
+        entries.push_back(std::move(e));
+        return &entries.back();
+    }
+
+    template <typename DropFn>
+    void invalidate_range(uintptr_t lo, uintptr_t hi, DropFn&& drop_fn) {
+        invalidate_entries(
+            entries,
+            total_bytes,
+            [](const BTileQ4Entry<Handle>& e) { return e.bytes; },
+            [lo, hi](const BTileQ4Entry<Handle>& e) {
+                const uintptr_t pw = reinterpret_cast<uintptr_t>(e.w);
+                const uintptr_t ps = reinterpret_cast<uintptr_t>(e.s);
+                return (pw >= lo && pw < hi) || (ps >= lo && ps < hi);
+            },
+            drop_fn);
+        for (auto it = seen.begin(); it != seen.end();) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
+            if (p >= lo && p < hi) {
+                it = seen.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    template <typename DropFn, typename BeforeEvictFn>
+    size_t trim(size_t target_bytes, DropFn&& drop_fn, BeforeEvictFn&& before_evict) {
+        return trim_lru(
+            entries,
+            total_bytes,
+            target_bytes,
+            [](const BTileQ4Entry<Handle>& e) { return e.stamp; },
+            [](const BTileQ4Entry<Handle>& e) { return e.bytes; },
+            drop_fn,
+            before_evict);
+    }
+
+    template <typename DropFn>
+    void clear(DropFn&& drop_fn) {
+        clear_entries(entries, total_bytes, drop_fn);
+        seen.clear();
+    }
+};
 
 } // namespace cache
 } // namespace rt

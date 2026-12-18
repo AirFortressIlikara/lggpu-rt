@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -480,6 +481,41 @@ inline bool run_w8a8_prefill(
     return run_gemm32_prefill<Slots>(
         m, n, k, 0, 0, out_f32, out_va, cfg_slots, no_kdepth, f32_epi_ok,
         compute_scale_inline, w8, ring);
+}
+
+inline bool fp32_gemm_cost_preferred(int64_t m, int64_t k, int64_t n) {
+    if (m <= 0 || k <= 0 || n <= 0) return false;
+    const double flops = 2.0 * static_cast<double>(m) * k * n;
+    const double chunks = static_cast<double>((k + 2047) / 2048);
+    const double dev_ms = 0.24 * chunks + flops * 0.021e-6;
+    const double host_ms = flops * 0.145e-6;
+    return dev_ms < host_ms * 0.9;
+}
+
+inline void format_gemm32_i32_image_name(char* out, size_t cap, int kb) {
+    if (kb == 112) {
+        std::snprintf(out, cap, "gemm32_1024.lgb");
+    } else {
+        std::snprintf(out, cap, "gemm32_k%d.lgb", kb);
+    }
+}
+
+inline bool format_gemm32_f32_image_name(char* out, size_t cap, int kb) {
+    if (kb <= 0 || kb > 128) return false;
+    std::snprintf(out, cap, "gemm32_f32_k%d.lgb", kb);
+    return true;
+}
+
+template <typename LoadImgFn>
+inline auto resolve_gemm32_i32_with_fallback(int* io_kb, LoadImgFn&& load_img)
+    -> decltype(load_img(*io_kb)) {
+    auto img = load_img(*io_kb);
+    if (img) return img;
+    if (*io_kb != 112) {
+        *io_kb = 112;
+        return load_img(112);
+    }
+    return img;
 }
 
 } // namespace gemm

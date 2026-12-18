@@ -34,16 +34,6 @@ size_t pack_cap_bytes() {
     return cached;
 }
 
-int64_t pick_v13_tier(int64_t k) {
-    if (k <= 0 || k > 18944 || (k % 128) != 0) return 0;
-    static constexpr int64_t kTiers[] = {
-        512, 1024, 1536, 2048, 3072, 3584, 4096, 8192, 8960, 11008, 18944};
-    for (int64_t t : kTiers) {
-        if (t >= k) return t;
-    }
-    return 0;
-}
-
 int max_gemv_i4_cl() {
     static const int cached = lggpu_blas_gemv_max_cl(4, false);
     return cached;
@@ -52,7 +42,7 @@ int max_gemv_i4_cl() {
 bool compute_v13_geom(int64_t n, int64_t k, int64_t* out_ktier, int64_t* out_npad,
                       int* out_cl, int64_t* out_waves) {
     return lggpu_blas_gemv_strip_geom(
-        n, k, pick_v13_tier(k), 2049, max_gemv_i4_cl(),
+        n, k, lggpu::rt::gemv::pick_v13_tier(k), 2049, max_gemv_i4_cl(),
         out_ktier, out_npad, out_cl, out_waves);
 }
 
@@ -210,10 +200,10 @@ bool lggpu_gemv_i4_geometry(int64_t n, int64_t k, int64_t* out_ktier, int64_t* o
 }
 
 bool lggpu_gemv_i4_preferred(int64_t n, int64_t k) {
-    int64_t k_tier = 0, n_pad = 0;
-    if (!lggpu_gemv_i4_geometry(n, k, &k_tier, &n_pad)) return false;
     static const int64_t min_macs = lggpu_blas_gemv_min_macs(524288ll);
-    return (n * k) >= min_macs;
+    if (!lggpu::rt::gemv::i4_preferred_macs(n, k, min_macs)) return false;
+    int64_t k_tier = 0, n_pad = 0;
+    return lggpu_gemv_i4_geometry(n, k, &k_tier, &n_pad);
 }
 
 bool lggpu_gemv_i4(
@@ -233,8 +223,7 @@ bool lggpu_gemv_i4(
     if (!compute_v13_geom(n, k, &k_tier, &np, &cl, &waves)) return false;
 
     char fname[64];
-    std::snprintf(fname, sizeof(fname), "gemv_i4_f32_v13_k%lld_c%d.lgb",
-                  static_cast<long long>(k_tier), cl);
+    lggpu::rt::gemv::format_v13_image_name(fname, sizeof(fname), k_tier, cl);
     const lggpu_kernel_image* img = lggpu_rt_load_kernel(fname);
     if (!img) return false;
 

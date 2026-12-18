@@ -11,12 +11,77 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
 namespace lggpu {
 namespace rt {
 namespace gemv {
+
+inline int64_t pick_v12_tier(int64_t k) {
+    if (k <= 0 || k > 18944) return 0;
+    static constexpr int64_t kTiers[] = {
+        1024, 1536, 2048, 3072, 3584, 4096, 8192, 8960, 11008, 18944};
+    for (int64_t t : kTiers) {
+        if (t >= k) return t;
+    }
+    return 0;
+}
+
+inline int64_t pick_v13_tier(int64_t k) {
+    if (k <= 0 || k > 18944 || (k % 128) != 0) return 0;
+    static constexpr int64_t kTiers[] = {
+        512, 1024, 1536, 2048, 3072, 3584, 4096, 8192, 8960, 11008, 18944};
+    for (int64_t t : kTiers) {
+        if (t >= k) return t;
+    }
+    return 0;
+}
+
+inline bool i8_pad_cost_acceptable(int64_t n, int64_t k, int64_t k_tier) {
+    if (k <= 0 || k_tier <= 0) return false;
+    if (k_tier == k) return true;
+    const double dev_ms =
+        0.045 + (static_cast<double>(n) * static_cast<double>(k_tier) / 1e6) / 6.0;
+    const double host_ms =
+        0.294 * (static_cast<double>(n) * static_cast<double>(k) / 1e6);
+    return dev_ms < host_ms * 0.95;
+}
+
+inline bool i4_preferred_macs(
+    int64_t n,
+    int64_t k,
+    int64_t min_macs = 524288ll) {
+    if (n <= 0 || k <= 0 || pick_v13_tier(k) == 0) return false;
+    return (n * k) >= min_macs;
+}
+
+inline void format_v12_image_name(
+    char* out,
+    size_t cap,
+    int64_t k_tier,
+    int cl) {
+    std::snprintf(
+        out,
+        cap,
+        "gemv_i8_f32_v12_k%lld_c%d.lgb",
+        static_cast<long long>(k_tier),
+        cl);
+}
+
+inline void format_v13_image_name(
+    char* out,
+    size_t cap,
+    int64_t k_tier,
+    int cl) {
+    std::snprintf(
+        out,
+        cap,
+        "gemv_i4_f32_v13_k%lld_c%d.lgb",
+        static_cast<long long>(k_tier),
+        cl);
+}
 
 struct StripGeom {
     int64_t n_pad = 0;

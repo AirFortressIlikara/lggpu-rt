@@ -141,11 +141,7 @@ bool lggpu_gemm_f32_preferred(int64_t m, int64_t k, int64_t n) {
     if (m < 32 || n < 32 || k <= 0) return false;
     const int64_t m_pad = ((m + 63) / 64) * 64;
     if ((m_pad / 32) > 1024) return false;
-    const double flops = 2.0 * static_cast<double>(m) * k * n;
-    const double chunks = static_cast<double>((k + 2047) / 2048);
-    const double dev_ms = 0.24 * chunks + flops * 0.021e-6;
-    const double host_ms = flops * 0.145e-6;
-    return dev_ms < host_ms * 0.9;
+    return lggpu::rt::gemm::fp32_gemm_cost_preferred(m, k, n);
 }
 
 bool lggpu_gemm_f32(
