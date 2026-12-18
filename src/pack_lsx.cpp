@@ -1680,4 +1680,40 @@ void lggpu_dequant_nbits_f32(
     }
 }
 
+void lggpu_unpack_gemv_i4_q4(
+    const uint8_t* packed,
+    int64_t n,
+    int64_t k,
+    uint8_t* dst) {
+    const int64_t row_bytes = k / 2;
+    const int64_t blocks = k / 32;
+    for (int64_t kb = 0; kb < blocks; ++kb) {
+        const uint8_t* plane =
+            packed + static_cast<size_t>(kb) * static_cast<size_t>(n) * 16u;
+        for (int64_t col = 0; col < n; ++col) {
+            uint64_t lo, hi;
+            std::memcpy(&lo, plane + static_cast<size_t>(col) * 16u, 8);
+            std::memcpy(&hi, plane + static_cast<size_t>(col) * 16u + 8, 8);
+            lo ^= 0x8888888888888888ull;
+            hi ^= 0x8888888888888888ull;
+            uint8_t* d = dst + col * row_bytes + kb * 16;
+            std::memcpy(d, &lo, 8);
+            std::memcpy(d + 8, &hi, 8);
+        }
+    }
+}
+
+void lggpu_unpack_gemv_scales_f32(
+    const float* packed,
+    int64_t n,
+    int64_t groups,
+    float* dst) {
+    for (int64_t g = 0; g < groups; ++g) {
+        const float* plane = packed + static_cast<size_t>(g) * static_cast<size_t>(n);
+        for (int64_t col = 0; col < n; ++col) {
+            dst[col * groups + g] = plane[col];
+        }
+    }
+}
+
 } // extern "C"

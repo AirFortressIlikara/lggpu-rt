@@ -346,6 +346,18 @@ void lggpu_dequant_nbits_f32(
     int64_t block_size,
     float* out_kn);
 
+void lggpu_unpack_gemv_i4_q4(
+    const uint8_t* packed,
+    int64_t n,
+    int64_t k,
+    uint8_t* dst);
+
+void lggpu_unpack_gemv_scales_f32(
+    const float* packed,
+    int64_t n,
+    int64_t groups,
+    float* dst);
+
 #ifdef __cplusplus
 }
 #endif

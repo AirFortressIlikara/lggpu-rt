@@ -217,6 +217,19 @@ void test_ort_and_gemv_pack_extensions() {
     lggpu_dequant_nbits_f32(dq_w, dq_s, dq_z, 1, 1, 4, 2, dq_out);
     CHECK(std::fabs(dq_out[0] - (-0.5f)) < 1e-6f && std::fabs(dq_out[1] - 0.5f) < 1e-6f,
           "dequant_nbits_f32");
+
+    /* 5. lggpu_unpack_gemv_i4_q4 & lggpu_unpack_gemv_scales_f32 roundtrip (k=128, n=4) */
+    std::vector<uint8_t> i4_orig(4 * 64);
+    for (size_t i = 0; i < i4_orig.size(); ++i) i4_orig[i] = static_cast<uint8_t>((i * 41 + 3) & 0xffu);
+    std::vector<float> sc_orig = {0.5f, 1.25f, 2.5f, 0.75f};
+    std::vector<uint8_t> i4_pk(4 * 64, 0);
+    std::vector<float> sc_pk(4, 0.0f);
+    lggpu_pack_gemv_i4_q4(i4_orig.data(), sc_orig.data(), 4, 4, 128, 128, i4_pk.data(), sc_pk.data());
+    std::vector<uint8_t> i4_rt(4 * 64, 0);
+    std::vector<float> sc_rt(4, 0.0f);
+    lggpu_unpack_gemv_i4_q4(i4_pk.data(), 4, 128, i4_rt.data());
+    lggpu_unpack_gemv_scales_f32(sc_pk.data(), 4, 1, sc_rt.data());
+    CHECK(i4_rt == i4_orig && sc_rt == sc_orig, "pack/unpack gemv_i4_q4 + scales roundtrip");
 }
 
 } // namespace
