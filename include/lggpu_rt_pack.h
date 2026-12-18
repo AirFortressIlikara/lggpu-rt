@@ -279,6 +279,73 @@ void lggpu_f32_to_nchw_f32(
     int64_t row_start,
     int64_t row_count);
 
+void lggpu_pack_a_i8_range(
+    const int8_t* a,
+    int64_t k_src,
+    int kb_stride,
+    int kb_begin,
+    int kb_count,
+    int tr_begin,
+    int tr_end,
+    int32_t* packed);
+
+void lggpu_pack_b_kn_i8_range(
+    const int8_t* b_kn,
+    int64_t n_stride,
+    int kb_stride,
+    int kb_begin,
+    int kb_count,
+    int tc_begin,
+    int tc_end,
+    int32_t* packed);
+
+void lggpu_pack_gemv_i8(
+    const int8_t* w_nk,
+    int64_t n,
+    int64_t np,
+    int64_t k,
+    int64_t k_tier,
+    uint8_t* dst);
+
+void lggpu_unpack_gemv_i8(
+    const uint8_t* packed,
+    int64_t n,
+    int64_t k,
+    int8_t* dst);
+
+void lggpu_pack_gemv_kn_i8(
+    const int8_t* w_kn,
+    int64_t n,
+    int64_t layout_n,
+    int64_t k,
+    int64_t pad_blocks,
+    int flip_sign,
+    int32_t* dst);
+
+void lggpu_pack_nbits_chunk(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int zp_packed,
+    int bits,
+    int blocks,
+    int chunk,
+    int n,
+    int col_base,
+    uint8_t* w_plane,
+    float* s_plane,
+    uint8_t* z_plane);
+
+void lggpu_dequant_nbits_f32(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int64_t n,
+    int64_t k_blocks,
+    int64_t bits,
+    int64_t block_size,
+    float* out_kn);
+
 #ifdef __cplusplus
 }
 #endif

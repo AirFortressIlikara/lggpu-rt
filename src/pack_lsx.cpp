@@ -160,6 +160,124 @@ inline void lsx_transpose_4x16_store(
 #endif
 }
 
+inline void lsx_transpose_4x16_b_to_lanes(
+    const uint8_t* r0,
+    const uint8_t* r1,
+    const uint8_t* r2,
+    const uint8_t* r3,
+    int32_t* out0,
+    int32_t* out1,
+    int32_t* out2,
+    int32_t* out3) {
+#if defined(__loongarch_sx)
+    const __m128i v0 = __lsx_vld(r0, 0);
+    const __m128i v1 = __lsx_vld(r1, 0);
+    const __m128i v2 = __lsx_vld(r2, 0);
+    const __m128i v3 = __lsx_vld(r3, 0);
+    const __m128i lo01 = __lsx_vilvl_b(v1, v0);
+    const __m128i hi01 = __lsx_vilvh_b(v1, v0);
+    const __m128i lo23 = __lsx_vilvl_b(v3, v2);
+    const __m128i hi23 = __lsx_vilvh_b(v3, v2);
+    __lsx_vst(__lsx_vilvl_h(lo23, lo01), out0, 0);
+    __lsx_vst(__lsx_vilvh_h(lo23, lo01), out1, 0);
+    __lsx_vst(__lsx_vilvl_h(hi23, hi01), out2, 0);
+    __lsx_vst(__lsx_vilvh_h(hi23, hi01), out3, 0);
+#else
+    int32_t* outs[4] = {out0, out1, out2, out3};
+    for (int g = 0; g < 4; ++g) {
+        const int c0 = g * 4;
+        for (int j = 0; j < 4; ++j) {
+            const int c = c0 + j;
+            const uint32_t w = static_cast<uint32_t>(r0[c]) |
+                (static_cast<uint32_t>(r1[c]) << 8) |
+                (static_cast<uint32_t>(r2[c]) << 16) |
+                (static_cast<uint32_t>(r3[c]) << 24);
+            outs[g][j] = static_cast<int32_t>(w);
+        }
+    }
+#endif
+}
+
+inline void lsx_transpose_16x16_b_xor(
+    const uint8_t* src,
+    int64_t stride,
+    uint8_t xor_val,
+    int32_t* dst) {
+#if defined(__loongarch_sx)
+    __m128i r[16];
+    if (xor_val != 0) {
+        const __m128i xv = __lsx_vreplgr2vr_b(static_cast<int>(xor_val));
+        for (int i = 0; i < 16; ++i) {
+            r[i] = __lsx_vxor_v(__lsx_vld(src + static_cast<size_t>(i) * stride, 0), xv);
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            r[i] = __lsx_vld(src + static_cast<size_t>(i) * stride, 0);
+        }
+    }
+    __m128i s1[16];
+    for (int i = 0; i < 8; ++i) {
+        s1[2 * i + 0] = __lsx_vilvl_b(r[2 * i + 1], r[2 * i]);
+        s1[2 * i + 1] = __lsx_vilvh_b(r[2 * i + 1], r[2 * i]);
+    }
+    __m128i s2[16];
+    for (int j = 0; j < 4; ++j) {
+        s2[4 * j + 0] = __lsx_vilvl_h(s1[4 * j + 2], s1[4 * j + 0]);
+        s2[4 * j + 1] = __lsx_vilvh_h(s1[4 * j + 2], s1[4 * j + 0]);
+        s2[4 * j + 2] = __lsx_vilvl_h(s1[4 * j + 3], s1[4 * j + 1]);
+        s2[4 * j + 3] = __lsx_vilvh_h(s1[4 * j + 3], s1[4 * j + 1]);
+    }
+    __m128i s3[16];
+    for (int k = 0; k < 2; ++k) {
+        for (int q = 0; q < 4; ++q) {
+            s3[8 * k + 2 * q + 0] = __lsx_vilvl_w(s2[8 * k + 4 + q], s2[8 * k + q]);
+            s3[8 * k + 2 * q + 1] = __lsx_vilvh_w(s2[8 * k + 4 + q], s2[8 * k + q]);
+        }
+    }
+    for (int p = 0; p < 8; ++p) {
+        __lsx_vst(__lsx_vilvl_d(s3[8 + p], s3[p]), dst + static_cast<size_t>(2 * p + 0) * 4, 0);
+        __lsx_vst(__lsx_vilvh_d(s3[8 + p], s3[p]), dst + static_cast<size_t>(2 * p + 1) * 4, 0);
+    }
+#else
+    for (int cc = 0; cc < 16; ++cc) {
+        int32_t* out = dst + static_cast<size_t>(cc) * 4;
+        for (int q = 0; q < 4; ++q) {
+            const int r0 = q * 4;
+            const uint32_t w =
+                static_cast<uint32_t>(static_cast<uint8_t>(src[(r0 + 0) * stride + cc] ^ xor_val)) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(src[(r0 + 1) * stride + cc] ^ xor_val)) << 8) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(src[(r0 + 2) * stride + cc] ^ xor_val)) << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(src[(r0 + 3) * stride + cc] ^ xor_val)) << 24);
+            out[q] = static_cast<int32_t>(w);
+        }
+    }
+#endif
+}
+
+inline void pack_b_kn_tile32_16_full(
+    const uint8_t* tile_base,
+    int64_t row_stride,
+    int32_t* out) {
+    for (int rr_grp = 0; rr_grp < 4; ++rr_grp) {
+        const uint8_t* r0 = tile_base + static_cast<size_t>(rr_grp * 4 + 0) * row_stride;
+        const uint8_t* r1 = tile_base + static_cast<size_t>(rr_grp * 4 + 1) * row_stride;
+        const uint8_t* r2 = tile_base + static_cast<size_t>(rr_grp * 4 + 2) * row_stride;
+        const uint8_t* r3 = tile_base + static_cast<size_t>(rr_grp * 4 + 3) * row_stride;
+        lsx_transpose_4x16_b_to_lanes(
+            r0, r1, r2, r3,
+            out + (0 * 4 + rr_grp) * 4,
+            out + (1 * 4 + rr_grp) * 4,
+            out + (2 * 4 + rr_grp) * 4,
+            out + (3 * 4 + rr_grp) * 4);
+        lsx_transpose_4x16_b_to_lanes(
+            r0 + 16, r1 + 16, r2 + 16, r3 + 16,
+            out + (4 * 4 + rr_grp) * 4,
+            out + (5 * 4 + rr_grp) * 4,
+            out + (6 * 4 + rr_grp) * 4,
+            out + (7 * 4 + rr_grp) * 4);
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -989,6 +1107,15 @@ void lggpu_pack_b_kn_i8(
         const int col_lim = std::min<int>(32, static_cast<int>(nc_real) - col_base_local);
         uint8_t tile[16][32];
         for (int kb = 0; kb < kb_count; ++kb) {
+            const int64_t r_base = row_off + static_cast<int64_t>(kb) * 16;
+            int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
+            if (col_lim == 32 && r_base + 16 <= row_off + kc) {
+                pack_b_kn_tile32_16_full(
+                    reinterpret_cast<const uint8_t*>(w_i8) + r_base * k_src + col_base,
+                    k_src,
+                    out);
+                continue;
+            }
             for (int rr = 0; rr < 16; ++rr) {
                 const int64_t r_rel = static_cast<int64_t>(kb) * 16 + rr;
                 if (r_rel < kc && col_lim > 0) {
@@ -1004,19 +1131,7 @@ void lggpu_pack_b_kn_i8(
                     std::memset(tile[rr], 0, 32);
                 }
             }
-            int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
-            for (int lane = 0; lane < 32; ++lane) {
-                const int rr0 = 4 * (lane & 3);
-                const int cc0 = 4 * (lane >> 2);
-                for (int j = 0; j < 4; ++j) {
-                    const int cc = cc0 + j;
-                    const uint32_t word = static_cast<uint32_t>(tile[rr0][cc]) |
-                        (static_cast<uint32_t>(tile[rr0 + 1][cc]) << 8) |
-                        (static_cast<uint32_t>(tile[rr0 + 2][cc]) << 16) |
-                        (static_cast<uint32_t>(tile[rr0 + 3][cc]) << 24);
-                    out[lane * 4 + j] = static_cast<int32_t>(word);
-                }
-            }
+            pack_b_kn_tile32_16_full(tile[0], 32, out);
         }
         if (kb_count < kb_stride) {
             int32_t* tail = packed + (static_cast<size_t>(tc) * kb_stride + kb_count) * 128;
@@ -1301,6 +1416,265 @@ void lggpu_f32_to_nchw_f32(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+void lggpu_pack_a_i8_range(
+    const int8_t* a,
+    int64_t k_src,
+    int kb_stride,
+    int kb_begin,
+    int kb_count,
+    int tr_begin,
+    int tr_end,
+    int32_t* packed) {
+    for (int tr = tr_begin; tr < tr_end; ++tr) {
+        for (int kb = kb_begin; kb < kb_begin + kb_count; ++kb) {
+            int32_t* out = packed + (static_cast<size_t>(tr) * kb_stride + kb) * 128;
+            const int col = kb * 16;
+            for (int g = 0; g < 8; ++g) {
+                const int row0 = tr * 32 + 4 * g;
+                const int8_t* base = a + static_cast<size_t>(row0) * k_src + col;
+                lsx_transpose_4x16_store(
+                    base + 0 * k_src, base + 1 * k_src, base + 2 * k_src, base + 3 * k_src,
+                    out + 16 * g);
+            }
+        }
+    }
+}
+
+void lggpu_pack_b_kn_i8_range(
+    const int8_t* b_kn,
+    int64_t n_stride,
+    int kb_stride,
+    int kb_begin,
+    int kb_count,
+    int tc_begin,
+    int tc_end,
+    int32_t* packed) {
+    const uint8_t* base_u8 = reinterpret_cast<const uint8_t*>(b_kn);
+    for (int tc = tc_begin; tc < tc_end; ++tc) {
+        for (int kb = kb_begin; kb < kb_begin + kb_count; ++kb) {
+            int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
+            const int64_t row = static_cast<int64_t>(kb) * 16;
+            const int64_t col = static_cast<int64_t>(tc) * 32;
+            pack_b_kn_tile32_16_full(base_u8 + row * n_stride + col, n_stride, out);
+        }
+    }
+}
+
+void lggpu_pack_gemv_i8(
+    const int8_t* w_nk,
+    int64_t n,
+    int64_t np,
+    int64_t k,
+    int64_t k_tier,
+    uint8_t* dst) {
+    uint32_t* out = reinterpret_cast<uint32_t*>(dst);
+    const int64_t blocks = k_tier / 32;
+#ifdef _OPENMP
+#pragma omp parallel if (blocks >= 16 && n >= 256)
+#endif
+    {
+        std::vector<uint32_t> stage(static_cast<size_t>(np), 0u);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t kb = 0; kb < blocks; ++kb) {
+            for (int64_t q = 0; q < 8; ++q) {
+                const int64_t k_off = kb * 32 + q * 4;
+                if (k_off + 4 <= k) {
+                    for (int64_t col = 0; col < n; ++col) {
+                        std::memcpy(&stage[static_cast<size_t>(col)], w_nk + col * k + k_off, 4);
+                    }
+                } else if (k_off < k) {
+                    const size_t rem = static_cast<size_t>(k - k_off);
+                    for (int64_t col = 0; col < n; ++col) {
+                        uint32_t word = 0;
+                        std::memcpy(&word, w_nk + col * k + k_off, rem);
+                        stage[static_cast<size_t>(col)] = word;
+                    }
+                } else {
+                    std::fill(stage.begin(), stage.begin() + static_cast<ptrdiff_t>(n), 0u);
+                }
+                uint32_t* plane = out + static_cast<size_t>(kb * 8 + q) * static_cast<size_t>(np);
+                std::memcpy(plane, stage.data(), static_cast<size_t>(np) * 4u);
+            }
+        }
+    }
+}
+
+void lggpu_unpack_gemv_i8(
+    const uint8_t* packed,
+    int64_t n,
+    int64_t k,
+    int8_t* dst) {
+    const uint32_t* in = reinterpret_cast<const uint32_t*>(packed);
+    const int64_t blocks = k / 32;
+    for (int64_t kb = 0; kb < blocks; ++kb) {
+        for (int64_t q = 0; q < 8; ++q) {
+            const int64_t k_off = kb * 32 + q * 4;
+            const uint32_t* plane = in + static_cast<size_t>(kb * 8 + q) * static_cast<size_t>(n);
+            for (int64_t col = 0; col < n; ++col) {
+                std::memcpy(dst + col * k + k_off, &plane[col], 4u);
+            }
+        }
+    }
+}
+
+void lggpu_pack_gemv_kn_i8(
+    const int8_t* w_kn,
+    int64_t n,
+    int64_t layout_n,
+    int64_t k,
+    int64_t pad_blocks,
+    int flip_sign,
+    int32_t* dst) {
+    const int64_t blocks = (pad_blocks > 0) ? pad_blocks : (k / 32);
+    const int64_t chunk_cols = (layout_n > 0) ? layout_n : n;
+    const int64_t n_chunks = (n + chunk_cols - 1) / chunk_cols;
+    const size_t chunk_words = static_cast<size_t>(blocks) * 2u * static_cast<size_t>(chunk_cols) * 4u;
+    const uint8_t x0 = (flip_sign != 0) ? static_cast<uint8_t>(0x80u) : 0u;
+    const uint8_t* src_u8 = reinterpret_cast<const uint8_t*>(w_kn);
+    const int64_t total_hb = blocks * 2;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (blocks >= 16 && n >= 256)
+#endif
+    for (int64_t hb = 0; hb < total_hb; ++hb) {
+        const int64_t kb = hb >> 1;
+        const int64_t h = hb & 1;
+        const int64_t base = kb * 32 + h * 16;
+        for (int64_t c = 0; c < n_chunks; ++c) {
+            int32_t* rowc = dst + static_cast<size_t>(c) * chunk_words +
+                static_cast<size_t>(hb) * static_cast<size_t>(chunk_cols) * 4u;
+            const int64_t col_begin = c * chunk_cols;
+            const int64_t cols = std::min(chunk_cols, n - col_begin);
+            if (cols < chunk_cols) {
+                std::memset(
+                    rowc + static_cast<size_t>(cols) * 4u,
+                    0,
+                    static_cast<size_t>(chunk_cols - cols) * 16u);
+            }
+            for (int64_t j0 = 0; j0 < cols; j0 += 16) {
+                const int64_t tw = std::min<int64_t>(16, cols - j0);
+                if (tw == 16 && base + 16 <= k) {
+                    lsx_transpose_16x16_b_xor(
+                        src_u8 + static_cast<size_t>(base) * static_cast<size_t>(n) + col_begin + j0,
+                        n,
+                        x0,
+                        rowc + static_cast<size_t>(j0) * 4u);
+                    continue;
+                }
+                uint8_t tile[16][16];
+                bool padded_row[16];
+                for (int r = 0; r < 16; ++r) {
+                    padded_row[r] = (base + r) >= k;
+                    if (padded_row[r]) {
+                        std::memset(tile[r], 0, sizeof(tile[r]));
+                    } else {
+                        std::memcpy(
+                            tile[r],
+                            src_u8 + static_cast<size_t>(base + r) * static_cast<size_t>(n) + col_begin + j0,
+                            static_cast<size_t>(tw));
+                    }
+                }
+                for (int64_t cc = 0; cc < tw; ++cc) {
+                    int32_t* out = rowc + static_cast<size_t>(j0 + cc) * 4u;
+                    const auto byte_at = [&](int rr) -> uint32_t {
+                        return padded_row[rr] ? 0u : static_cast<uint32_t>(static_cast<uint8_t>(tile[rr][cc] ^ x0));
+                    };
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        const uint32_t w = byte_at(static_cast<int>(q * 4u)) |
+                            (byte_at(static_cast<int>(q * 4u + 1u)) << 8) |
+                            (byte_at(static_cast<int>(q * 4u + 2u)) << 16) |
+                            (byte_at(static_cast<int>(q * 4u + 3u)) << 24);
+                        out[q] = static_cast<int32_t>(w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void lggpu_pack_nbits_chunk(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int zp_packed,
+    int bits,
+    int blocks,
+    int chunk,
+    int n,
+    int col_base,
+    uint8_t* w_plane,
+    float* s_plane,
+    uint8_t* z_plane) {
+    const int elem = 32 * bits / 8;
+    const int zp_per_col = (blocks * bits + 7) / 8;
+    const uint32_t mask = (1u << bits) - 1u;
+    for (int kb = 0; kb < blocks; ++kb) {
+        for (int j = 0; j < chunk; ++j) {
+            const int col = col_base + j;
+            const int64_t at = static_cast<int64_t>(kb) * chunk + j;
+            if (col >= n) {
+                std::memset(w_plane + at * elem, 0, static_cast<size_t>(elem));
+                s_plane[at] = 0.0f;
+                z_plane[at] = 0u;
+                continue;
+            }
+            const int64_t src = static_cast<int64_t>(col) * blocks + kb;
+            std::memcpy(w_plane + at * elem, packed + src * elem, static_cast<size_t>(elem));
+            s_plane[at] = scales[src];
+            if (zero_points == nullptr) {
+                z_plane[at] = 8u;
+            } else if (zp_packed != 0) {
+                const unsigned bit = static_cast<unsigned>(kb) * static_cast<unsigned>(bits);
+                const int64_t byte_off = static_cast<int64_t>(bit >> 3);
+                const int64_t base = static_cast<int64_t>(col) * zp_per_col + byte_off;
+                unsigned window = zero_points[base];
+                if (((bit & 7u) + static_cast<unsigned>(bits) > 8u) && (byte_off + 1 < zp_per_col)) {
+                    window |= static_cast<unsigned>(zero_points[base + 1]) << 8;
+                }
+                z_plane[at] = static_cast<uint8_t>((window >> (bit & 7u)) & mask);
+            } else {
+                z_plane[at] = zero_points[src];
+            }
+        }
+    }
+}
+
+void lggpu_dequant_nbits_f32(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int64_t n,
+    int64_t k_blocks,
+    int64_t bits,
+    int64_t block_size,
+    float* out_kn) {
+    const int64_t blob = block_size * bits / 8;
+    const uint32_t mask = (uint32_t{1} << bits) - 1u;
+    const float default_zp = static_cast<float>(int64_t{1} << (bits - 1));
+    for (int64_t ni = 0; ni < n; ++ni) {
+        const uint8_t* row = packed + ni * k_blocks * blob;
+        for (int64_t kb = 0; kb < k_blocks; ++kb) {
+            const uint8_t* blk = row + kb * blob;
+            const float s = scales[ni * k_blocks + kb];
+            const float zp = zero_points != nullptr
+                ? static_cast<float>(zero_points[ni * k_blocks + kb])
+                : default_zp;
+            for (int64_t v = 0; v < block_size; ++v) {
+                const int64_t bit = v * bits;
+                const int64_t byte = bit >> 3;
+                const uint32_t shift = static_cast<uint32_t>(bit & 7);
+                const uint32_t window =
+                    static_cast<uint32_t>(blk[byte]) |
+                    (static_cast<uint32_t>(byte + 1 < blob ? blk[byte + 1] : 0) << 8);
+                const uint32_t value = (window >> shift) & mask;
+                out_kn[(kb * block_size + v) * n + ni] =
+                    (static_cast<float>(value) - zp) * s;
             }
         }
     }

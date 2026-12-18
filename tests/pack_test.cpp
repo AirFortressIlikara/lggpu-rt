@@ -123,12 +123,109 @@ void test_nchw_and_w4_helpers() {
     CHECK(std::fabs(nchw_q[0] - 1.5f) < 1e-6f && std::fabs(nchw_q[1] - 8.5f) < 1e-6f, "dequant_c_to_nchw");
 }
 
+void test_ort_and_gemv_pack_extensions() {
+    /* 1. pack_a_i8_range & pack_b_kn_i8_range match full pack_a_i8 / pack_b_kn_i8 */
+    std::vector<int8_t> a_mk(64 * 32, 0);
+    std::vector<int8_t> b_kn(32 * 64, 0);
+    for (int r = 0; r < 64; ++r) {
+        for (int c = 0; c < 32; ++c) {
+            a_mk[r * 32 + c] = static_cast<int8_t>((r * 7 + c * 3) % 23 - 11);
+        }
+    }
+    for (int r = 0; r < 32; ++r) {
+        for (int c = 0; c < 64; ++c) {
+            b_kn[r * 64 + c] = static_cast<int8_t>((r * 5 + c * 11) % 19 - 9);
+        }
+    }
+    std::vector<int32_t> a_full(2 * 2 * 128, -1), a_rng(2 * 2 * 128, -1);
+    lggpu_pack_a_i8(a_mk.data(), 64, 64, 32, 0, 32, 2, a_full.data());
+    lggpu_pack_a_i8_range(a_mk.data(), 32, 2, 0, 2, 0, 2, a_rng.data());
+    CHECK(a_full == a_rng, "pack_a_i8_range matches pack_a_i8");
+
+    std::vector<int32_t> b_full(2 * 2 * 128, -1), b_rng(2 * 2 * 128, -1);
+    lggpu_pack_b_kn_i8(b_kn.data(), 0, 64, 64, 64, 0, 32, 2, b_full.data());
+    lggpu_pack_b_kn_i8_range(b_kn.data(), 64, 2, 0, 2, 0, 2, b_rng.data());
+    CHECK(b_full == b_rng, "pack_b_kn_i8_range matches pack_b_kn_i8");
+
+    /* 2. lggpu_pack_gemv_i8 / lggpu_unpack_gemv_i8 roundtrip (no xor) */
+    std::vector<int8_t> w_nk(32 * 32, 0);
+    for (int i = 0; i < 32 * 32; ++i) w_nk[i] = static_cast<int8_t>((i * 13 + 5) % 29 - 14);
+    std::vector<uint8_t> gemv_p(32 * 32, 0);
+    std::vector<int8_t> gemv_u(32 * 32, 0);
+    lggpu_pack_gemv_i8(w_nk.data(), 32, 32, 32, 32, gemv_p.data());
+    lggpu_unpack_gemv_i8(gemv_p.data(), 32, 32, gemv_u.data());
+    CHECK(gemv_u == w_nk, "pack/unpack gemv_i8 roundtrip");
+
+    /* 3. lggpu_pack_gemv_kn_i8 (exact K*N + padded chunk + flip_sign against scalar ref) */
+    const int64_t k_kn = 35, pad_blocks = 2, n_kn = 20, layout_n = 16;
+    std::vector<int8_t> w_kn(k_kn * n_kn);
+    for (int64_t r = 0; r < k_kn; ++r) {
+        for (int64_t c = 0; c < n_kn; ++c) {
+            w_kn[r * n_kn + c] = static_cast<int8_t>((r * 17 + c * 9) % 127 - 63);
+        }
+    }
+    const int64_t n_chunks = (n_kn + layout_n - 1) / layout_n;
+    const size_t chunk_words = static_cast<size_t>(pad_blocks) * 2u * static_cast<size_t>(layout_n) * 4u;
+    std::vector<int32_t> kn_got(n_chunks * chunk_words, -1);
+    std::vector<int32_t> kn_ref(n_chunks * chunk_words, 0);
+    lggpu_pack_gemv_kn_i8(w_kn.data(), n_kn, layout_n, k_kn, pad_blocks, 1, kn_got.data());
+    for (int64_t kb = 0; kb < pad_blocks; ++kb) {
+        for (int64_t h = 0; h < 2; ++h) {
+            const int64_t base = kb * 32 + h * 16;
+            for (int64_t col = 0; col < n_kn; ++col) {
+                const int64_t c = col / layout_n;
+                const int64_t jc = col % layout_n;
+                int32_t* out = kn_ref.data() + static_cast<size_t>(c) * chunk_words +
+                    static_cast<size_t>(kb * 2 + h) * static_cast<size_t>(layout_n) * 4u +
+                    static_cast<size_t>(jc) * 4u;
+                for (int q = 0; q < 4; ++q) {
+                    uint32_t word = 0;
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const int64_t row = base + q * 4 + rr;
+                        const uint8_t b = (row < k_kn)
+                            ? static_cast<uint8_t>(static_cast<uint8_t>(w_kn[row * n_kn + col]) ^ 0x80u)
+                            : 0u;
+                        word |= static_cast<uint32_t>(b) << (rr * 8);
+                    }
+                    out[q] = static_cast<int32_t>(word);
+                }
+            }
+        }
+    }
+    CHECK(kn_got == kn_ref, "pack_gemv_kn_i8 matches scalar ref with padding and flip_sign");
+
+    /* 4. lggpu_pack_nbits_chunk (3-bit cross-byte zp + tail zeroing) & lggpu_dequant_nbits_f32 */
+    const int n_nb = 2, blocks_nb = 2, chunk_nb = 3, bits_zp = 3;
+    std::vector<uint8_t> w_nb(n_nb * blocks_nb * (32 * bits_zp / 8), 0x5au);
+    std::vector<float> s_nb = {0.5f, 1.5f, 2.0f, 0.25f};
+    std::vector<uint8_t> zp_packed = {0x1au, 0x2du}; // col0 bits [0..2]=2, [3..5]=3; col1 bits [0..2]=5, [3..5]=5
+    std::vector<uint8_t> w_pl(blocks_nb * chunk_nb * (32 * bits_zp / 8), 0xffu);
+    std::vector<float> s_pl(blocks_nb * chunk_nb, -1.0f);
+    std::vector<uint8_t> z_pl(blocks_nb * chunk_nb, 0xffu);
+    lggpu_pack_nbits_chunk(
+        w_nb.data(), s_nb.data(), zp_packed.data(), 1, bits_zp,
+        blocks_nb, chunk_nb, n_nb, 0, w_pl.data(), s_pl.data(), z_pl.data());
+    CHECK(z_pl[0] == 2u && z_pl[chunk_nb + 0] == 3u && z_pl[chunk_nb + 1] == 5u,
+          "pack_nbits_chunk 3-bit zp extraction");
+    CHECK(z_pl[2] == 0u && s_pl[2] == 0.0f && w_pl[2 * 12] == 0u,
+          "pack_nbits_chunk tail col zeroing");
+
+    const uint8_t dq_w[1] = {0x73u}; // v0=3, v1=7
+    const float dq_s[1] = {0.25f};
+    const uint8_t dq_z[1] = {5u};
+    float dq_out[2]{};
+    lggpu_dequant_nbits_f32(dq_w, dq_s, dq_z, 1, 1, 4, 2, dq_out);
+    CHECK(std::fabs(dq_out[0] - (-0.5f)) < 1e-6f && std::fabs(dq_out[1] - 0.5f) < 1e-6f,
+          "dequant_nbits_f32");
+}
+
 } // namespace
 
 int main(void) {
     test_quant_and_dequant();
     test_pack_b_and_gemv_u4();
     test_nchw_and_w4_helpers();
+    test_ort_and_gemv_pack_extensions();
     if (g_failures != 0) {
         std::fprintf(stderr, "pack_test: %d failure(s)\n", g_failures);
         return 1;
