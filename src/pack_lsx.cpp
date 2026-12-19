@@ -1985,4 +1985,203 @@ void lggpu_quant_nbits_a_i32(
     }
 }
 
+void lggpu_xor_u8_to_i8(
+    const uint8_t* src,
+    size_t count,
+    int8_t* dst) {
+    if (count == 0 || src == nullptr || dst == nullptr) return;
+#if defined(__loongarch_sx)
+    const size_t vec_n = count / 16u;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (count >= (1u << 20))
+#endif
+    for (size_t v = 0; v < vec_n; ++v) {
+        const __m128i x = __lsx_vld(src + v * 16u, 0);
+        __lsx_vst(__lsx_vxori_b(x, 0x80u), dst + v * 16u, 0);
+    }
+    for (size_t i = vec_n * 16u; i < count; ++i) {
+        dst[i] = static_cast<int8_t>(src[i] ^ 0x80u);
+    }
+#else
+    const size_t u64_n = count / 8u;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (count >= (1u << 20))
+#endif
+    for (size_t v = 0; v < u64_n; ++v) {
+        uint64_t val = 0;
+        std::memcpy(&val, src + v * 8u, 8);
+        val ^= 0x8080808080808080ULL;
+        std::memcpy(dst + v * 8u, &val, 8);
+    }
+    for (size_t i = u64_n * 8u; i < count; ++i) {
+        dst[i] = static_cast<int8_t>(src[i] ^ 0x80u);
+    }
+#endif
+}
+
+void lggpu_col_sum_i8(
+    const int8_t* b,
+    int64_t k,
+    int64_t n,
+    int64_t* sum_b) {
+    if (n <= 0 || sum_b == nullptr) return;
+    if (k <= 0 || b == nullptr) {
+        std::memset(sum_b, 0, static_cast<size_t>(n) * sizeof(int64_t));
+        return;
+    }
+#ifdef _OPENMP
+#pragma omp parallel if (k * n >= (1LL << 20) && n >= 1024)
+#endif
+    {
+        int tid = 0, nthr = 1;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+        nthr = omp_get_num_threads();
+#endif
+        const int64_t vec_n = n / 16;
+        const int64_t c0 = ((vec_n * tid) / nthr) * 16;
+        const int64_t c1 = ((vec_n * (tid + 1)) / nthr) * 16;
+        const int64_t tail_start = vec_n * 16;
+        for (int64_t j = c0; j < c1; ++j) sum_b[j] = 0;
+        if (tid == nthr - 1) {
+            for (int64_t j = tail_start; j < n; ++j) sum_b[j] = 0;
+        }
+#if defined(__loongarch_sx)
+        auto acc16_h_to_i64 = [sum_b](int64_t j, __m128i s_lo, __m128i s_hi) {
+            const __m128i w0 = __lsx_vsrai_w(__lsx_vilvl_h(s_lo, s_lo), 16);
+            const __m128i w1 = __lsx_vsrai_w(__lsx_vilvh_h(s_lo, s_lo), 16);
+            const __m128i w2 = __lsx_vsrai_w(__lsx_vilvl_h(s_hi, s_hi), 16);
+            const __m128i w3 = __lsx_vsrai_w(__lsx_vilvh_h(s_hi, s_hi), 16);
+            const __m128i d0 = __lsx_vsrai_d(__lsx_vilvl_w(w0, w0), 32);
+            const __m128i d1 = __lsx_vsrai_d(__lsx_vilvh_w(w0, w0), 32);
+            const __m128i d2 = __lsx_vsrai_d(__lsx_vilvl_w(w1, w1), 32);
+            const __m128i d3 = __lsx_vsrai_d(__lsx_vilvh_w(w1, w1), 32);
+            const __m128i d4 = __lsx_vsrai_d(__lsx_vilvl_w(w2, w2), 32);
+            const __m128i d5 = __lsx_vsrai_d(__lsx_vilvh_w(w2, w2), 32);
+            const __m128i d6 = __lsx_vsrai_d(__lsx_vilvl_w(w3, w3), 32);
+            const __m128i d7 = __lsx_vsrai_d(__lsx_vilvh_w(w3, w3), 32);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 0, 0), d0), sum_b + j + 0, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 2, 0), d1), sum_b + j + 2, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 4, 0), d2), sum_b + j + 4, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 6, 0), d3), sum_b + j + 6, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 8, 0), d4), sum_b + j + 8, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 10, 0), d5), sum_b + j + 10, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 12, 0), d6), sum_b + j + 12, 0);
+            __lsx_vst(__lsx_vadd_d(__lsx_vld(sum_b + j + 14, 0), d7), sum_b + j + 14, 0);
+        };
+        int64_t t = 0;
+        for (; t + 4 <= k; t += 4) {
+            const int8_t* r0 = b + static_cast<size_t>(t + 0) * static_cast<size_t>(n);
+            const int8_t* r1 = b + static_cast<size_t>(t + 1) * static_cast<size_t>(n);
+            const int8_t* r2 = b + static_cast<size_t>(t + 2) * static_cast<size_t>(n);
+            const int8_t* r3 = b + static_cast<size_t>(t + 3) * static_cast<size_t>(n);
+            for (int64_t j = c0; j < c1; j += 16) {
+                const __m128i b0 = __lsx_vld(r0 + j, 0);
+                const __m128i b1 = __lsx_vld(r1 + j, 0);
+                const __m128i b2 = __lsx_vld(r2 + j, 0);
+                const __m128i b3 = __lsx_vld(r3 + j, 0);
+                const __m128i lo0 = __lsx_vsrai_h(__lsx_vilvl_b(b0, b0), 8);
+                const __m128i hi0 = __lsx_vsrai_h(__lsx_vilvh_b(b0, b0), 8);
+                const __m128i lo1 = __lsx_vsrai_h(__lsx_vilvl_b(b1, b1), 8);
+                const __m128i hi1 = __lsx_vsrai_h(__lsx_vilvh_b(b1, b1), 8);
+                const __m128i lo2 = __lsx_vsrai_h(__lsx_vilvl_b(b2, b2), 8);
+                const __m128i hi2 = __lsx_vsrai_h(__lsx_vilvh_b(b2, b2), 8);
+                const __m128i lo3 = __lsx_vsrai_h(__lsx_vilvl_b(b3, b3), 8);
+                const __m128i hi3 = __lsx_vsrai_h(__lsx_vilvh_b(b3, b3), 8);
+                const __m128i s_lo = __lsx_vadd_h(__lsx_vadd_h(lo0, lo1), __lsx_vadd_h(lo2, lo3));
+                const __m128i s_hi = __lsx_vadd_h(__lsx_vadd_h(hi0, hi1), __lsx_vadd_h(hi2, hi3));
+                acc16_h_to_i64(j, s_lo, s_hi);
+            }
+            if (tid == nthr - 1) {
+                for (int64_t j = tail_start; j < n; ++j) {
+                    sum_b[j] += static_cast<int64_t>(r0[j]) + r1[j] + r2[j] + r3[j];
+                }
+            }
+        }
+        for (; t < k; ++t) {
+            const int8_t* row = b + static_cast<size_t>(t) * static_cast<size_t>(n);
+            for (int64_t j = c0; j < c1; j += 16) {
+                const __m128i bv = __lsx_vld(row + j, 0);
+                acc16_h_to_i64(
+                    j,
+                    __lsx_vsrai_h(__lsx_vilvl_b(bv, bv), 8),
+                    __lsx_vsrai_h(__lsx_vilvh_b(bv, bv), 8));
+            }
+            if (tid == nthr - 1) {
+                for (int64_t j = tail_start; j < n; ++j) sum_b[j] += row[j];
+            }
+        }
+#else
+        for (int64_t t = 0; t < k; ++t) {
+            const int8_t* row = b + static_cast<size_t>(t) * static_cast<size_t>(n);
+            for (int64_t j = c0; j < c1; ++j) sum_b[j] += row[j];
+            if (tid == nthr - 1) {
+                for (int64_t j = tail_start; j < n; ++j) sum_b[j] += row[j];
+            }
+        }
+#endif
+    }
+}
+
+void lggpu_add_i32_zp_bias_row(
+    int32_t* y_row,
+    const int64_t* sum_b,
+    int64_t n,
+    int64_t za0,
+    int64_t zbk,
+    int32_t rb) {
+    if (n <= 0 || y_row == nullptr) return;
+    if (sum_b == nullptr) {
+        const int32_t flat = static_cast<int32_t>(zbk) + rb;
+        if (flat == 0) return;
+#if defined(__loongarch_sx)
+        const __m128i vf = __lsx_vreplgr2vr_w(flat);
+        const int64_t v4_n = n / 4;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 32768)
+#endif
+        for (int64_t blk = 0; blk < v4_n; ++blk) {
+            const int64_t j = blk * 4;
+            __lsx_vst(__lsx_vadd_w(__lsx_vld(y_row + j, 0), vf), y_row + j, 0);
+        }
+        for (int64_t j = v4_n * 4; j < n; ++j) y_row[j] += flat;
+#else
+        for (int64_t j = 0; j < n; ++j) y_row[j] += flat;
+#endif
+        return;
+    }
+#if defined(__loongarch_sx)
+    using v2d = int64_t __attribute__((vector_size(16)));
+    const v2d vneg_za = {-za0, -za0};
+    const v2d vzbk = {zbk, zbk};
+    const __m128i vrb = __lsx_vreplgr2vr_w(rb);
+    const int64_t v4_n = n / 4;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 32768)
+#endif
+    for (int64_t blk = 0; blk < v4_n; ++blk) {
+        const int64_t j = blk * 4;
+        v2d sb0, sb1;
+        std::memcpy(&sb0, sum_b + j, 16);
+        std::memcpy(&sb1, sum_b + j + 2, 16);
+        const v2d c0 = vneg_za * sb0 + vzbk;
+        const v2d c1 = vneg_za * sb1 + vzbk;
+        const __m128i cb = __lsx_vpickev_w(
+            reinterpret_cast<__m128i>(c1), reinterpret_cast<__m128i>(c0));
+        const __m128i vy = __lsx_vld(y_row + j, 0);
+        __lsx_vst(__lsx_vadd_w(__lsx_vadd_w(vy, cb), vrb), y_row + j, 0);
+    }
+    for (int64_t j = v4_n * 4; j < n; ++j) {
+        y_row[j] += static_cast<int32_t>(-za0 * sum_b[j] + zbk) + rb;
+    }
+#else
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 32768)
+#endif
+    for (int64_t j = 0; j < n; ++j) {
+        y_row[j] += static_cast<int32_t>(-za0 * sum_b[j] + zbk) + rb;
+    }
+#endif
+}
+
 } // extern "C"

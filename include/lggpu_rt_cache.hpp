@@ -186,6 +186,21 @@ struct BTileQ4Entry {
 };
 
 template <typename Handle>
+struct BTileF32Entry {
+    const float* b_root = nullptr;
+    size_t sub_elems = 0;
+    int64_t kc = 0;
+    int64_t nc = 0;
+    int64_t kmax = 0;
+    int64_t n_pad = 0;
+    int64_t ldb = 0;
+    bool b_trans_nk = false;
+    Handle bo{};
+    size_t bo_bytes = 0;
+    uint64_t stamp = 0;
+};
+
+template <typename Handle>
 struct BTileI8Cache {
     std::vector<BTileI8Entry<Handle>> entries;
     size_t total_bytes = 0;
@@ -395,6 +410,91 @@ struct BTileQ4Cache {
     void clear(DropFn&& drop_fn) {
         clear_entries(entries, total_bytes, drop_fn);
         seen.clear();
+    }
+};
+
+template <typename Handle>
+struct BTileF32Cache {
+    std::vector<BTileF32Entry<Handle>> entries;
+    size_t total_bytes = 0;
+    uint64_t clock = 0;
+
+    template <
+        typename AllocFn,
+        typename PackFn,
+        typename DropFn,
+        typename BeforeEvictFn>
+    Handle get_or_insert(
+        const float* b_root,
+        size_t sub_elems,
+        int64_t kc,
+        int64_t nc,
+        int64_t kmax,
+        int64_t n_pad,
+        int64_t ldb,
+        bool b_trans_nk,
+        size_t cap_bytes,
+        AllocFn&& alloc_fn,
+        PackFn&& pack_fn,
+        DropFn&& drop_fn,
+        BeforeEvictFn&& before_evict) {
+        for (auto& e : entries) {
+            if (e.b_root == b_root && e.sub_elems == sub_elems && e.kc == kc &&
+                e.nc == nc && e.kmax == kmax && e.n_pad == n_pad &&
+                e.ldb == ldb && e.b_trans_nk == b_trans_nk) {
+                e.stamp = ++clock;
+                return e.bo;
+            }
+        }
+        const size_t want =
+            static_cast<size_t>(kmax) * static_cast<size_t>(n_pad) * 4u;
+        if (want > cap_bytes) return Handle{};
+        evict_lru_to_fit(
+            entries,
+            total_bytes,
+            cap_bytes,
+            want,
+            [](const BTileF32Entry<Handle>& e) { return e.stamp; },
+            [](const BTileF32Entry<Handle>& e) { return e.bo_bytes; },
+            drop_fn,
+            before_evict);
+        Handle bo = alloc_fn(want);
+        if (!bo) return Handle{};
+        pack_fn(bo, want);
+        entries.push_back(BTileF32Entry<Handle>{
+            b_root, sub_elems, kc, nc, kmax, n_pad, ldb, b_trans_nk, bo, want, ++clock});
+        total_bytes += want;
+        return bo;
+    }
+
+    template <typename DropFn>
+    void invalidate_range(uintptr_t lo, uintptr_t hi, DropFn&& drop_fn) {
+        invalidate_entries(
+            entries,
+            total_bytes,
+            [](const BTileF32Entry<Handle>& e) { return e.bo_bytes; },
+            [lo, hi](const BTileF32Entry<Handle>& e) {
+                const uintptr_t p = reinterpret_cast<uintptr_t>(e.b_root);
+                return p >= lo && p < hi;
+            },
+            drop_fn);
+    }
+
+    template <typename DropFn, typename BeforeEvictFn>
+    size_t trim(size_t target_bytes, DropFn&& drop_fn, BeforeEvictFn&& before_evict) {
+        return trim_lru(
+            entries,
+            total_bytes,
+            target_bytes,
+            [](const BTileF32Entry<Handle>& e) { return e.stamp; },
+            [](const BTileF32Entry<Handle>& e) { return e.bo_bytes; },
+            drop_fn,
+            before_evict);
+    }
+
+    template <typename DropFn>
+    void clear(DropFn&& drop_fn) {
+        clear_entries(entries, total_bytes, drop_fn);
     }
 };
 

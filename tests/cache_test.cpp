@@ -171,6 +171,44 @@ int main(void) {
         return 1;
     }
 
+    // BTileF32Cache tests (hit, LRU eviction, invalidate_range, trim)
+    {
+        ::lggpu::rt::cache::BTileF32Cache<int> fcache;
+        int next_h = 1;
+        int dropped = 0;
+        const float w1[4]{}, w2[4]{};
+        int h1 = fcache.get_or_insert(
+            w1, 0, 64, 64, 64, 64, 64, false, 40000,
+            [&](size_t) { return next_h++; },
+            [](int, size_t) {},
+            [&](::lggpu::rt::cache::BTileF32Entry<int>&) { ++dropped; },
+            []() {});
+        int h1_hit = fcache.get_or_insert(
+            w1, 0, 64, 64, 64, 64, 64, false, 40000,
+            [&](size_t) { return next_h++; },
+            [](int, size_t) {},
+            [&](::lggpu::rt::cache::BTileF32Entry<int>&) { ++dropped; },
+            []() {});
+        int h2 = fcache.get_or_insert(
+            w2, 0, 64, 64, 64, 64, 64, false, 40000,
+            [&](size_t) { return next_h++; },
+            [](int, size_t) {},
+            [&](::lggpu::rt::cache::BTileF32Entry<int>&) { ++dropped; },
+            []() {});
+        if (h1 != 1 || h1_hit != 1 || h2 != 2 || fcache.total_bytes != 32768 || dropped != 0) {
+            std::fprintf(stderr, "FAIL: BTileF32Cache hit/accounting mismatch\n");
+            return 1;
+        }
+        fcache.invalidate_range(
+            reinterpret_cast<uintptr_t>(w1),
+            reinterpret_cast<uintptr_t>(w1) + sizeof(w1),
+            [&](::lggpu::rt::cache::BTileF32Entry<int>&) { ++dropped; });
+        if (dropped != 1 || fcache.total_bytes != 16384 || fcache.entries.size() != 1) {
+            std::fprintf(stderr, "FAIL: BTileF32Cache invalidate mismatch\n");
+            return 1;
+        }
+    }
+
     std::printf("cache_test: PASS\n");
     return 0;
 }

@@ -11,6 +11,7 @@
  * LSX/OpenMP fast paths have a single source of truth.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -393,6 +394,25 @@ void lggpu_quant_nbits_a_i32(
     float* sum_out,
     int dp4a,
     uint8_t* dp4a_out);
+
+void lggpu_xor_u8_to_i8(
+    const uint8_t* src,
+    size_t count,
+    int8_t* dst);
+
+void lggpu_col_sum_i8(
+    const int8_t* b,
+    int64_t k,
+    int64_t n,
+    int64_t* sum_b);
+
+void lggpu_add_i32_zp_bias_row(
+    int32_t* y_row,
+    const int64_t* sum_b,
+    int64_t n,
+    int64_t za0,
+    int64_t zbk,
+    int32_t rb);
 
 #ifdef __cplusplus
 }

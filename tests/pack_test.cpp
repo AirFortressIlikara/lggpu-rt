@@ -272,6 +272,40 @@ void test_ort_and_gemv_pack_extensions() {
     CHECK(std::fabs(wb_dst[0] - 11.5f) < 1e-6f && std::fabs(wb_dst[4] - 56.5f) < 1e-6f &&
               wb_dst[5] == 99.f && std::fabs(wb_dst[6 + 4] - 16.5f) < 1e-6f && wb_dst[6 + 5] == 88.f,
           "writeback_fgemm32_tile accumulate+bias");
+
+    /* 8. lggpu_xor_u8_to_i8, lggpu_col_sum_i8, and lggpu_add_i32_zp_bias_row */
+    const size_t xlen = 37;
+    std::vector<uint8_t> xu8(xlen);
+    std::vector<int8_t> xi8(xlen, 0);
+    for (size_t i = 0; i < xlen; ++i) xu8[i] = static_cast<uint8_t>((i * 29 + 7) & 0xffu);
+    lggpu_xor_u8_to_i8(xu8.data(), xlen, xi8.data());
+    bool xor_ok = true;
+    for (size_t i = 0; i < xlen; ++i) {
+        if (xi8[i] != static_cast<int8_t>(xu8[i] ^ 0x80u)) xor_ok = false;
+    }
+    CHECK(xor_ok, "xor_u8_to_i8 exact parity");
+
+    const int cs_k = 7, cs_n = 21;
+    std::vector<int8_t> cs_b(static_cast<size_t>(cs_k) * cs_n);
+    for (size_t i = 0; i < cs_b.size(); ++i) cs_b[i] = static_cast<int8_t>(((i * 37 + 11) % 255) - 127);
+    std::vector<int64_t> cs_got(cs_n, 123);
+    lggpu_col_sum_i8(cs_b.data(), cs_k, cs_n, cs_got.data());
+    bool cs_ok = true;
+    for (int j = 0; j < cs_n; ++j) {
+        int64_t ref_s = 0;
+        for (int t = 0; t < cs_k; ++t) ref_s += cs_b[static_cast<size_t>(t) * cs_n + j];
+        if (cs_got[j] != ref_s) cs_ok = false;
+    }
+    CHECK(cs_ok, "col_sum_i8 exact parity");
+
+    std::vector<int32_t> y_zp(cs_n);
+    std::vector<int32_t> y_ref(cs_n);
+    for (int j = 0; j < cs_n; ++j) {
+        y_zp[j] = (j - 10) * 1000;
+        y_ref[j] = y_zp[j] + static_cast<int32_t>(-int64_t{-3} * cs_got[j] + 777) + (-19);
+    }
+    lggpu_add_i32_zp_bias_row(y_zp.data(), cs_got.data(), cs_n, -3, 777, -19);
+    CHECK(y_zp == y_ref, "add_i32_zp_bias_row exact parity");
 }
 
 } // namespace
