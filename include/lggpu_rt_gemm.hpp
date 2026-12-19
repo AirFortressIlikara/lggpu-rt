@@ -16,9 +16,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__loongarch_sx)
-#include <lsxintrin.h>
-#endif
+#include "lggpu_rt_pack.h"
 
 namespace lggpu {
 namespace rt {
@@ -129,73 +127,7 @@ inline void pack_fgemm32_a_k_major(
     int64_t kc,
     int64_t lda,
     float* __restrict__ dst) {
-    const int64_t n_k4 = (kc + 3) / 4;
-    const size_t tail_bytes = m_pad > m ? static_cast<size_t>(m_pad - m) * 4u : 0u;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (m * kc >= 8192)
-#endif
-    for (int64_t kb = 0; kb < n_k4; ++kb) {
-        const int64_t kk0 = kb * 4;
-        if (kk0 + 4 <= kc) {
-            float* d0 = dst + (kk0 + 0) * m_pad;
-            float* d1 = dst + (kk0 + 1) * m_pad;
-            float* d2 = dst + (kk0 + 2) * m_pad;
-            float* d3 = dst + (kk0 + 3) * m_pad;
-            int64_t i = 0;
-            for (; i + 4 <= m; i += 4) {
-#if defined(__loongarch_sx)
-                const float* s0 = a + (i + 0) * lda + kk0;
-                const float* s1 = a + (i + 1) * lda + kk0;
-                const float* s2 = a + (i + 2) * lda + kk0;
-                const float* s3 = a + (i + 3) * lda + kk0;
-                const __m128i r0 = __lsx_vld(s0, 0);
-                const __m128i r1 = __lsx_vld(s1, 0);
-                const __m128i r2 = __lsx_vld(s2, 0);
-                const __m128i r3 = __lsx_vld(s3, 0);
-                const __m128i t0 = __lsx_vilvl_w(r1, r0);
-                const __m128i t1 = __lsx_vilvh_w(r1, r0);
-                const __m128i t2 = __lsx_vilvl_w(r3, r2);
-                const __m128i t3 = __lsx_vilvh_w(r3, r2);
-                __lsx_vst(__lsx_vilvl_d(t2, t0), d0 + i, 0);
-                __lsx_vst(__lsx_vilvh_d(t2, t0), d1 + i, 0);
-                __lsx_vst(__lsx_vilvl_d(t3, t1), d2 + i, 0);
-                __lsx_vst(__lsx_vilvh_d(t3, t1), d3 + i, 0);
-#else
-                for (int r = 0; r < 4; ++r) {
-                    const float* sr = a + (i + r) * lda + kk0;
-                    d0[i + r] = sr[0];
-                    d1[i + r] = sr[1];
-                    d2[i + r] = sr[2];
-                    d3[i + r] = sr[3];
-                }
-#endif
-            }
-            for (; i < m; ++i) {
-                const float* sr = a + i * lda + kk0;
-                d0[i] = sr[0];
-                d1[i] = sr[1];
-                d2[i] = sr[2];
-                d3[i] = sr[3];
-            }
-            if (tail_bytes > 0) {
-                std::memset(d0 + m, 0, tail_bytes);
-                std::memset(d1 + m, 0, tail_bytes);
-                std::memset(d2 + m, 0, tail_bytes);
-                std::memset(d3 + m, 0, tail_bytes);
-            }
-        } else {
-            for (int64_t kk = kk0; kk < kc; ++kk) {
-                const float* src = a + kk;
-                float* col = dst + kk * m_pad;
-                for (int64_t i = 0; i < m; ++i) {
-                    col[i] = src[i * lda];
-                }
-                if (tail_bytes > 0) {
-                    std::memset(col + m, 0, tail_bytes);
-                }
-            }
-        }
-    }
+    ::lggpu_pack_fgemm32_a_k_major(a, m, m_pad, kc, lda, dst);
 }
 
 inline void pack_fgemm32_b(
@@ -206,85 +138,7 @@ inline void pack_fgemm32_b(
     int64_t ldb,
     bool b_trans_nk,
     float* __restrict__ dst) {
-    const size_t tail_bytes = n_pad > nc ? static_cast<size_t>(n_pad - nc) * 4u : 0u;
-    if (!b_trans_nk) {
-        if (nc == n_pad && ldb == nc) {
-            std::memcpy(dst, b, static_cast<size_t>(kc) * static_cast<size_t>(nc) * 4u);
-        } else {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (kc * n_pad >= 16384)
-#endif
-            for (int64_t kk = 0; kk < kc; ++kk) {
-                float* row = dst + kk * n_pad;
-                std::memcpy(row, b + kk * ldb, static_cast<size_t>(nc) * 4u);
-                if (tail_bytes > 0) std::memset(row + nc, 0, tail_bytes);
-            }
-        }
-        return;
-    }
-    const int64_t n_k4 = (kc + 3) / 4;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (kc * nc >= 8192)
-#endif
-    for (int64_t kb = 0; kb < n_k4; ++kb) {
-        const int64_t kk0 = kb * 4;
-        if (kk0 + 4 <= kc) {
-            float* d0 = dst + (kk0 + 0) * n_pad;
-            float* d1 = dst + (kk0 + 1) * n_pad;
-            float* d2 = dst + (kk0 + 2) * n_pad;
-            float* d3 = dst + (kk0 + 3) * n_pad;
-            int64_t col = 0;
-            for (; col + 4 <= nc; col += 4) {
-#if defined(__loongarch_sx)
-                const float* s0 = b + (col + 0) * ldb + kk0;
-                const float* s1 = b + (col + 1) * ldb + kk0;
-                const float* s2 = b + (col + 2) * ldb + kk0;
-                const float* s3 = b + (col + 3) * ldb + kk0;
-                const __m128i r0 = __lsx_vld(s0, 0);
-                const __m128i r1 = __lsx_vld(s1, 0);
-                const __m128i r2 = __lsx_vld(s2, 0);
-                const __m128i r3 = __lsx_vld(s3, 0);
-                const __m128i t0 = __lsx_vilvl_w(r1, r0);
-                const __m128i t1 = __lsx_vilvh_w(r1, r0);
-                const __m128i t2 = __lsx_vilvl_w(r3, r2);
-                const __m128i t3 = __lsx_vilvh_w(r3, r2);
-                __lsx_vst(__lsx_vilvl_d(t2, t0), d0 + col, 0);
-                __lsx_vst(__lsx_vilvh_d(t2, t0), d1 + col, 0);
-                __lsx_vst(__lsx_vilvl_d(t3, t1), d2 + col, 0);
-                __lsx_vst(__lsx_vilvh_d(t3, t1), d3 + col, 0);
-#else
-                for (int c = 0; c < 4; ++c) {
-                    const float* sr = b + (col + c) * ldb + kk0;
-                    d0[col + c] = sr[0];
-                    d1[col + c] = sr[1];
-                    d2[col + c] = sr[2];
-                    d3[col + c] = sr[3];
-                }
-#endif
-            }
-            for (; col < nc; ++col) {
-                const float* sr = b + col * ldb + kk0;
-                d0[col] = sr[0];
-                d1[col] = sr[1];
-                d2[col] = sr[2];
-                d3[col] = sr[3];
-            }
-            if (tail_bytes > 0) {
-                std::memset(d0 + nc, 0, tail_bytes);
-                std::memset(d1 + nc, 0, tail_bytes);
-                std::memset(d2 + nc, 0, tail_bytes);
-                std::memset(d3 + nc, 0, tail_bytes);
-            }
-        } else {
-            for (int64_t kk = kk0; kk < kc; ++kk) {
-                float* row = dst + kk * n_pad;
-                for (int64_t col = 0; col < nc; ++col) {
-                    row[col] = b[col * ldb + kk];
-                }
-                if (tail_bytes > 0) std::memset(row + nc, 0, tail_bytes);
-            }
-        }
-    }
+    ::lggpu_pack_fgemm32_b(b, kc, nc, n_pad, ldb, b_trans_nk ? 1 : 0, dst);
 }
 
 inline void writeback_fgemm32_tile(
@@ -296,51 +150,8 @@ inline void writeback_fgemm32_tile(
     int64_t ldc,
     bool accumulate,
     const float* __restrict__ bias_row = nullptr) {
-    if (!accumulate && bias_row == nullptr && nc == n_pad && ldc == nc) {
-        std::memcpy(c_dst, c_src, static_cast<size_t>(m) * static_cast<size_t>(nc) * 4u);
-        return;
-    }
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (m * nc >= 32768)
-#endif
-    for (int64_t r = 0; r < m; ++r) {
-        const float* sr = c_src + r * n_pad;
-        float* dr = c_dst + r * ldc;
-        if (!accumulate) {
-            if (bias_row == nullptr) {
-                std::memcpy(dr, sr, static_cast<size_t>(nc) * 4u);
-            } else {
-                int64_t col = 0;
-#if defined(__loongarch_sx)
-                for (; col + 4 <= nc; col += 4) {
-                    const __m128 vs = reinterpret_cast<__m128>(__lsx_vld(sr + col, 0));
-                    const __m128 vb = reinterpret_cast<__m128>(__lsx_vld(bias_row + col, 0));
-                    __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfadd_s(vs, vb)), dr + col, 0);
-                }
-#endif
-                for (; col < nc; ++col) dr[col] = sr[col] + bias_row[col];
-            }
-        } else {
-            int64_t col = 0;
-#if defined(__loongarch_sx)
-            for (; col + 4 <= nc; col += 4) {
-                const __m128 vd = reinterpret_cast<__m128>(__lsx_vld(dr + col, 0));
-                const __m128 vs = reinterpret_cast<__m128>(__lsx_vld(sr + col, 0));
-                __m128 sum = __lsx_vfadd_s(vd, vs);
-                if (bias_row != nullptr) {
-                    const __m128 vb = reinterpret_cast<__m128>(__lsx_vld(bias_row + col, 0));
-                    sum = __lsx_vfadd_s(sum, vb);
-                }
-                __lsx_vst(reinterpret_cast<__m128i>(sum), dr + col, 0);
-            }
-#endif
-            if (bias_row == nullptr) {
-                for (; col < nc; ++col) dr[col] += sr[col];
-            } else {
-                for (; col < nc; ++col) dr[col] += sr[col] + bias_row[col];
-            }
-        }
-    }
+    ::lggpu_writeback_fgemm32_tile(
+        c_src, m, nc, n_pad, c_dst, ldc, accumulate ? 1 : 0, bias_row);
 }
 
 template <typename PrepBFn, typename LaunchTileFn, typename AddInplaceFn>

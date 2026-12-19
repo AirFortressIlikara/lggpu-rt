@@ -358,6 +358,42 @@ void lggpu_unpack_gemv_scales_f32(
     int64_t groups,
     float* dst);
 
+void lggpu_pack_fgemm32_a_k_major(
+    const float* a,
+    int64_t m,
+    int64_t m_pad,
+    int64_t kc,
+    int64_t lda,
+    float* dst);
+
+void lggpu_pack_fgemm32_b(
+    const float* b,
+    int64_t kc,
+    int64_t nc,
+    int64_t n_pad,
+    int64_t ldb,
+    int b_trans_nk,
+    float* dst);
+
+void lggpu_writeback_fgemm32_tile(
+    const float* c_src,
+    int64_t m,
+    int64_t nc,
+    int64_t n_pad,
+    float* c_dst,
+    int64_t ldc,
+    int accumulate,
+    const float* bias_row);
+
+void lggpu_quant_nbits_a_i32(
+    const float* a,
+    int blocks,
+    int32_t* a32_out,
+    float* scales_out,
+    float* sum_out,
+    int dp4a,
+    uint8_t* dp4a_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -182,7 +182,7 @@ if(LGGPU_RT_BUILD_TESTS)
 
     add_executable(lggpu_blas_internal_test tests/blas_internal_test.cpp src/rt_host.cpp)
     target_include_directories(lggpu_blas_internal_test PRIVATE include src)
-    target_link_libraries(lggpu_blas_internal_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
+    target_link_libraries(lggpu_blas_internal_test PRIVATE lggpu_pack Threads::Threads m ${CMAKE_DL_LIBS})
 
     add_executable(lggpu_pack_test tests/pack_test.cpp src/pack_lsx.cpp)
     target_include_directories(lggpu_pack_test PRIVATE include)

@@ -230,6 +230,48 @@ void test_ort_and_gemv_pack_extensions() {
     lggpu_unpack_gemv_i4_q4(i4_pk.data(), 4, 128, i4_rt.data());
     lggpu_unpack_gemv_scales_f32(sc_pk.data(), 4, 1, sc_rt.data());
     CHECK(i4_rt == i4_orig && sc_rt == sc_orig, "pack/unpack gemv_i4_q4 + scales roundtrip");
+
+    /* 6. lggpu_quant_nbits_a_i32 exact parity with scalar round-half-away-from-zero */
+    float nbits_a[64];
+    for (int i = 0; i < 32; ++i) nbits_a[i] = static_cast<float>((i - 16) * 0.375f);
+    for (int i = 0; i < 32; ++i) nbits_a[32 + i] = 0.0f;
+    nbits_a[32 + 5] = 0.5f;
+    nbits_a[32 + 6] = -0.5f;
+    int32_t a32[64]{};
+    float q_sc[2]{}, q_sum[2]{};
+    uint8_t dp4a_bytes[64]{};
+    lggpu_quant_nbits_a_i32(nbits_a, 2, a32, q_sc, q_sum, 1, dp4a_bytes);
+    bool nbits_ok = true;
+    for (int kb = 0; kb < 2; ++kb) {
+        const float* row = nbits_a + kb * 32;
+        float mx = 0.0f;
+        for (int i = 0; i < 32; ++i) mx = std::max(mx, std::fabs(row[i]));
+        const float exp_sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+        const float inv = mx > 0.0f ? 127.0f / mx : 1.0f;
+        int exp_sum = 0;
+        for (int i = 0; i < 32; ++i) {
+            const float t = row[i] * inv;
+            const int q = std::max(-127, std::min(127, static_cast<int>(t + (t >= 0.0f ? 0.5f : -0.5f))));
+            if (a32[kb * 32 + i] != q) nbits_ok = false;
+            exp_sum += q;
+        }
+        if (std::fabs(q_sc[kb] - exp_sc) > 1e-7f || std::fabs(q_sum[kb] - static_cast<float>(exp_sum)) > 1e-5f) {
+            nbits_ok = false;
+        }
+    }
+    CHECK(nbits_ok && dp4a_bytes[4] == static_cast<uint8_t>(static_cast<int8_t>(a32[1])),
+          "quant_nbits_a_i32 + dp4a layout");
+
+    /* 7. lggpu_writeback_fgemm32_tile accumulate + bias */
+    const float wb_src[2 * 8] = {1.f, 2.f, 3.f, 4.f, 5.f,  9.f, 9.f, 9.f,
+                                 6.f, 7.f, 8.f, 9.f, 10.f, 9.f, 9.f, 9.f};
+    const float wb_bias[5] = {0.5f, -1.f, 2.f, 0.f, 1.5f};
+    float wb_dst[2 * 6] = {10.f, 20.f, 30.f, 40.f, 50.f, 99.f,
+                           1.f,  2.f,  3.f,  4.f,  5.f,  88.f};
+    lggpu_writeback_fgemm32_tile(wb_src, 2, 5, 8, wb_dst, 6, 1, wb_bias);
+    CHECK(std::fabs(wb_dst[0] - 11.5f) < 1e-6f && std::fabs(wb_dst[4] - 56.5f) < 1e-6f &&
+              wb_dst[5] == 99.f && std::fabs(wb_dst[6 + 4] - 16.5f) < 1e-6f && wb_dst[6 + 5] == 88.f,
+          "writeback_fgemm32_tile accumulate+bias");
 }
 
 } // namespace
