@@ -226,6 +226,51 @@ bool lggpu_gemm_f32(
     float* c,
     const float* bias);
 
+/* Extended FP32 GEMM: C_out = alpha * op(A) * op(B) + beta * C_in (+ bias).
+ * Supports arbitrary lda/ldb/ldc (0 = tightly packed), A^T/B^T/C_in^T,
+ * C_in == C_out aliasing, and optional B-tile LRU caching (b_cache_ok). */
+bool lggpu_gemm_f32_ex(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const float* a,
+    int64_t lda,
+    bool a_trans_km,
+    const float* b,
+    int64_t ldb,
+    bool b_trans_nk,
+    float beta,
+    const float* c_in,
+    int64_t ldc_in,
+    bool c_in_trans,
+    float* c_out,
+    int64_t ldc_out,
+    const float* bias,
+    bool b_cache_ok);
+
+/* Batched FP32 GEMM: for each i in [0, batch),
+ * C[c_offsets[i]] = alpha * op(A[a_offsets[i]]) * op(B[b_offsets[i]]) + beta * C[c_offsets[i]]. */
+bool lggpu_gemm_f32_batch(
+    int64_t batch,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const float* a,
+    const size_t* a_offsets,
+    int64_t lda,
+    bool a_trans_km,
+    const float* b,
+    const size_t* b_offsets,
+    int64_t ldb,
+    bool b_trans_nk,
+    float beta,
+    float* c,
+    const size_t* c_offsets,
+    int64_t ldc,
+    bool b_cache_ok);
+
 #ifdef __cplusplus
 }
 #endif
