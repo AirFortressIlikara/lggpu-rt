@@ -128,7 +128,7 @@ bool launch_fgemm32_tile_async(
     const lggpu_kernel_image* img = lggpu_rt_load_kernel(fname);
     if (!img) return false;
 
-    const uint32_t rows_real = static_cast<uint32_t>(m_pad / 32);
+    const uint32_t rows_real = static_cast<uint32_t>(m_pad / 64);
     const uint32_t cols = static_cast<uint32_t>(n_pad / 64);
     const uint32_t blocks = rows_real * cols;
     if (blocks == 0 || blocks > 1024) return false;
@@ -249,9 +249,9 @@ bool run_fgemm32_core(
     int64_t ldc,
     bool b_cache_ok) {
     const int64_t m_pad = ((m + 63) / 64) * 64;
-    const int64_t row_blocks32 = m_pad / 32;
-    if (row_blocks32 > 1024) return false;
-    const int64_t max_n_blocks = std::max<int64_t>(1, 1024 / row_blocks32);
+    const int64_t row_blocks64 = m_pad / 64;
+    if (row_blocks64 > 1024) return false;
+    const int64_t max_n_blocks = std::max<int64_t>(1, 1024 / row_blocks64);
     const int64_t n_tile_max = max_n_blocks * 64;
 
     std::lock_guard<std::mutex> lk(g_f32.mu);
@@ -301,7 +301,7 @@ extern "C" {
 bool lggpu_gemm_f32_preferred(int64_t m, int64_t k, int64_t n) {
     if (m < 32 || n < 32 || k <= 0) return false;
     const int64_t m_pad = ((m + 63) / 64) * 64;
-    if ((m_pad / 32) > 1024) return false;
+    if ((m_pad / 64) > 1024) return false;
     return lggpu::rt::gemm::fp32_gemm_cost_preferred(m, k, n);
 }
 
