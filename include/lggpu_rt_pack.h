@@ -6,8 +6,8 @@
  * Shared host LSX quantize, tile-pack, GEMV-pack and accumulator-dequantize
  * primitives implementing the LG200 .lgb kernel data contracts.
  *
- * Consumers (lggpu_blas and PyTorch aten/native/lggpu) compile
- * lggpu-rt/src/pack_lsx.cpp directly against this header so packing layouts and
+ * Consumers link liblggpu_pack (src/pack_lsx.cpp, src/pack_nbits.cpp,
+ * src/pack_fgemm32.cpp) against this header so packing layouts and
  * LSX/OpenMP fast paths have a single source of truth.
  */
 

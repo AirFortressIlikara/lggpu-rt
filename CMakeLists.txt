@@ -10,6 +10,7 @@ add_compile_options(-Wall -Wextra)
 option(LGGPU_RT_BUILD_SHARED "Build shared lggpu libraries alongside static" ON)
 option(LGGPU_RT_BUILD_TESTS "Build lggpu-rt smoke test binary" ON)
 option(LGGPU_RT_EMBED_ALL_KERNELS "Embed all .lgb kernels instead of allowlisted set" OFF)
+option(LGGPU_PACK_ENABLE_LSX "Enable LoongArch LSX SIMD in liblggpu_pack (OFF for non-LSX hosts)" ON)
 
 set(LGGPU_KERNEL_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../pytorch-lg200/build-loongarch64/lggpu-kernels"
@@ -72,14 +73,22 @@ set(LGGPU_BLAS_SOURCES
     src/op_gemm_f32.cpp
 )
 
-add_library(lggpu_pack STATIC src/pack_lsx.cpp)
+add_library(lggpu_pack STATIC
+    src/pack_lsx.cpp
+    src/pack_nbits.cpp
+    src/pack_fgemm32.cpp
+)
 target_include_directories(lggpu_pack
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
-    target_compile_options(lggpu_pack PRIVATE -O3 -mlsx -fno-math-errno -mcmodel=extreme)
+    if(LGGPU_PACK_ENABLE_LSX)
+        target_compile_options(lggpu_pack PRIVATE -O3 -mlsx -fno-math-errno -mcmodel=extreme)
+    else()
+        target_compile_options(lggpu_pack PRIVATE -O3 -mno-lsx -fno-math-errno -mcmodel=extreme)
+    endif()
 else()
     target_compile_options(lggpu_pack PRIVATE -O3 -fno-math-errno)
 endif()
@@ -138,6 +147,8 @@ if(LGGPU_RT_BUILD_SHARED)
 endif()
 
 if(LGGPU_RT_BUILD_TESTS)
+    enable_testing()
+
     add_executable(lggpu_rt_test tests/lggpu_rt_test.c)
     target_link_libraries(lggpu_rt_test PRIVATE lggpu_blas lggpu_rt m)
 
@@ -184,14 +195,10 @@ if(LGGPU_RT_BUILD_TESTS)
     target_include_directories(lggpu_blas_internal_test PRIVATE include src)
     target_link_libraries(lggpu_blas_internal_test PRIVATE lggpu_pack Threads::Threads m ${CMAKE_DL_LIBS})
 
-    add_executable(lggpu_pack_test tests/pack_test.cpp src/pack_lsx.cpp)
+    add_executable(lggpu_pack_test tests/pack_test.cpp)
     target_include_directories(lggpu_pack_test PRIVATE include)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
-        target_compile_options(lggpu_pack_test PRIVATE -O3 -mlsx -fno-math-errno)
-    else()
-        target_compile_options(lggpu_pack_test PRIVATE -O3 -fno-math-errno)
-    endif()
-    target_link_libraries(lggpu_pack_test PRIVATE Threads::Threads m)
+    target_compile_options(lggpu_pack_test PRIVATE -O3 -fno-math-errno)
+    target_link_libraries(lggpu_pack_test PRIVATE lggpu_pack Threads::Threads m)
 
     add_executable(lggpu_sync_board_test tests/sync_board_test.cpp)
     target_include_directories(lggpu_sync_board_test PRIVATE include)
@@ -206,6 +213,30 @@ if(LGGPU_RT_BUILD_TESTS)
     target_link_libraries(lggpu_outbo_board_test PRIVATE
         -Wl,--start-group lggpu_blas lggpu_rt -Wl,--end-group
         Threads::Threads m)
+
+    foreach(_host_test
+        lggpu_pool_test
+        lggpu_kernel_test
+        lggpu_image_test
+        lggpu_kcd_env_test
+        lggpu_sync_test
+        lggpu_mem_stats_test
+        lggpu_host_test
+        lggpu_cache_test
+        lggpu_outbo_pool_test
+        lggpu_blas_internal_test
+        lggpu_pack_test)
+        add_test(NAME ${_host_test} COMMAND ${_host_test})
+        set_tests_properties(${_host_test} PROPERTIES LABELS "host")
+    endforeach()
+
+    foreach(_board_test
+        lggpu_rt_test
+        lggpu_sync_board_test
+        lggpu_outbo_board_test)
+        add_test(NAME ${_board_test} COMMAND ${_board_test})
+        set_tests_properties(${_board_test} PROPERTIES LABELS "board")
+    endforeach()
 endif()
 
 include(GNUInstallDirs)
