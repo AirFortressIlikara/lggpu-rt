@@ -76,6 +76,7 @@ struct PendingFGemmTile {
     int64_t m = 0;
     int64_t nc = 0;
     int64_t n_pad = 0;
+    int64_t c_stride = 0;
     float* c_dst = nullptr;
     int64_t ldc = 0;
     bool accumulate = false;
@@ -96,7 +97,7 @@ void writeback_fgemm32_slot(unsigned slot, PendingFGemmTile* pending) {
     if (!p.valid) return;
     const float* csrc = static_cast<const float*>(g_f32.c[slot]->cpu);
     lggpu::rt::gemm::writeback_fgemm32_tile(
-        csrc, p.m, p.nc, p.n_pad, p.c_dst, p.ldc, p.accumulate);
+        csrc, p.m, p.nc, p.c_stride, p.c_dst, p.ldc, p.accumulate);
     p.valid = false;
 }
 
@@ -123,8 +124,14 @@ bool launch_fgemm32_tile_async(
     const int64_t kmax = lggpu::rt::gemm::pick_fgemm32_kmax(kc);
     if (kmax == 0) return false;
 
+    const bool use_pad = lggpu::rt::gemm::fgemm32_use_padded_kernel(m_pad, n_pad);
+    const int64_t pad_floats = use_pad ? lggpu::rt::gemm::kFgemm32PadFloats : 0;
+    const int64_t rows_pad_a = m_pad + pad_floats;
+    const int64_t n_pad_b = n_pad + pad_floats;
+
     char fname[64];
-    std::snprintf(fname, sizeof(fname), "fgemm32_k%lld.lgb", static_cast<long long>(kmax));
+    std::snprintf(fname, sizeof(fname), "fgemm32_k%lld%s.lgb",
+                  static_cast<long long>(kmax), use_pad ? "_pad" : "");
     const lggpu_kernel_image* img = lggpu_rt_load_kernel(fname);
     if (!img) return false;
 
@@ -135,9 +142,11 @@ bool launch_fgemm32_tile_async(
     const uint32_t items = blocks * 32u;
 
     const int64_t pad_rows = 64 * 16;
-    const size_t a_bytes = static_cast<size_t>(m_pad + pad_rows) * static_cast<size_t>(kmax) * 4u;
-    const size_t b_bytes = static_cast<size_t>(kmax) * static_cast<size_t>(n_pad) * 4u;
-    const size_t c_bytes = static_cast<size_t>(m_pad + pad_rows) * static_cast<size_t>(n_pad) * 4u;
+    const size_t a_bytes =
+        static_cast<size_t>(rows_pad_a + pad_rows) * static_cast<size_t>(kmax) * 4u;
+    const size_t b_bytes = static_cast<size_t>(kmax) * static_cast<size_t>(n_pad_b) * 4u;
+    const size_t c_bytes =
+        static_cast<size_t>(m_pad + pad_rows) * static_cast<size_t>(n_pad_b) * 4u;
     const size_t t_bytes = 64u << 10;
 
     const bool f32_trace = lggpu_rt_env_str("LGGPU_F32_TRACE") != nullptr;
@@ -159,16 +168,16 @@ bool launch_fgemm32_tile_async(
     if (b_cache_ok && b_cap > 0) {
         ensure_f32_cache_hooks_locked();
         b_bo = g_f32.b_cache.get_or_insert(
-            b_root, b_sub_elems, kc, nc, kmax, n_pad, ldb, b_trans_nk, b_cap,
+            b_root, b_sub_elems, kc, nc, kmax, n_pad_b, ldb, b_trans_nk, b_cap,
             [](size_t want) -> lggpu_bo* { return lggpu_rt_alloc_gtt(want, false); },
             [&](lggpu_bo* bo, size_t /*want*/) {
                 float* b_dst = static_cast<float*>(bo->cpu);
-                lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad, ldb, b_trans_nk, b_dst);
+                lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
                 if (kmax > kc) {
                     std::memset(
-                        b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad),
+                        b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad_b),
                         0,
-                        static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad) * 4u);
+                        static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad_b) * 4u);
                 }
             },
             drop_f32_bo,
@@ -178,12 +187,12 @@ bool launch_fgemm32_tile_async(
         if (!ensure_bo(&g_f32.b[slot], &g_f32.b_bytes[slot], b_bytes)) return false;
         b_bo = g_f32.b[slot];
         float* b_dst = static_cast<float*>(b_bo->cpu);
-        lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad, ldb, b_trans_nk, b_dst);
+        lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
         if (kmax > kc) {
             std::memset(
-                b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad),
+                b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad_b),
                 0,
-                static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad) * 4u);
+                static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad_b) * 4u);
         }
     }
 
@@ -191,12 +200,12 @@ bool launch_fgemm32_tile_async(
     std::memset(g_f32.tickets[slot]->cpu, 0, t_bytes);
 
     float* a_dst = static_cast<float*>(g_f32.a[slot]->cpu);
-    lggpu::rt::gemm::pack_fgemm32_a_k_major(a, m, m_pad, kc, lda, a_dst);
+    lggpu::rt::gemm::pack_fgemm32_a_k_major(a, m, rows_pad_a, kc, lda, a_dst);
     if (kmax > kc) {
         std::memset(
-            a_dst + static_cast<size_t>(kc) * static_cast<size_t>(m_pad),
+            a_dst + static_cast<size_t>(kc) * static_cast<size_t>(rows_pad_a),
             0,
-            static_cast<size_t>(kmax - kc) * static_cast<size_t>(m_pad) * 4u);
+            static_cast<size_t>(kmax - kc) * static_cast<size_t>(rows_pad_a) * 4u);
     }
     const auto t3 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
@@ -223,7 +232,7 @@ bool launch_fgemm32_tile_async(
     __sync_synchronize();
     if (!ring->submit_slot(slot, &lp)) return false;
 
-    pending[slot] = PendingFGemmTile{true, m, nc, n_pad, c_dst, ldc, accumulate};
+    pending[slot] = PendingFGemmTile{true, m, nc, n_pad, n_pad_b, c_dst, ldc, accumulate};
     if (f32_trace) {
         const auto us = [](auto a, auto b) {
             return std::chrono::duration<double, std::micro>(b - a).count();

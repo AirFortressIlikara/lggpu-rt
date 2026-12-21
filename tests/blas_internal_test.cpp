@@ -249,6 +249,10 @@ int main(void) {
     CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(64) == 64, "fgemm32 kmax 64");
     CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(64, false) == 512, "fgemm32 kmax min512");
     CHECK(lggpu::rt::gemm::pick_fgemm32_kmax(2049) == 0, "fgemm32 kmax >2048");
+    CHECK(lggpu::rt::gemm::kFgemm32PadFloats == 96, "fgemm32 pad floats");
+    CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(512, 1024), "fgemm32 pad off small");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(2048, 1024), "fgemm32 pad on m2048");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 2048), "fgemm32 pad on n2048");
 
     {
         float epi[64 + 64 + 64] = {};

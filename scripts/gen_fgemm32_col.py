@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build optimized fgemm32_k{512,1024,1792,2048}.lgb kernels for lggpu-rt.
+"""Build optimized fgemm32_k{512,1024,1792,2048}[_pad].lgb kernels for lggpu-rt.
 
-Combines three verified optimizations (all bit-exact, max_abs=0.000e+00 vs CPU):
+Combines four verified optimizations (all bit-exact, max_abs=0.000e+00 vs CPU):
   1. General (any M, N) column-major ticket order (--col): replaces divisor
      `cols = n_pad >> 6` with `rows = m_pad >> 6` (v12 >> 22) and swaps (v1, v4),
      so consecutive waves reuse B across rows for both square and rectangular shapes.
@@ -12,6 +12,23 @@ Combines three verified optimizations (all bit-exact, max_abs=0.000e+00 vs CPU):
      redundant v_addc_u32 / v_sll_b64 / v_mov_imm_b32 inside the loop (64 -> ~22
      non-FMA ALU instructions per 4-k iteration; all buffers stay within a single
      256 MB-aligned GTT window so lo-32 never carries).
+  4. Row-stride padding (--pad-a/--pad-b, 96 floats each): LG200 has no L2 and a
+     small set-associative L1, so a packed row stride of 8192 B (2048 floats)
+     maps every K row to the same cache sets.  The *_pad kernels add 96 floats
+     to both packed row strides; the host selects them when m_pad or n_pad is a
+     multiple of 2048 and packs with the same stride.
+
+Committed images are rebuilt with (from the lggpu-rt directory):
+  for k in 512 1024 1792; do
+    python3 scripts/gen_fgemm32_col.py --kmax $k --load-bl0 --tight \\
+      --out kernels/fgemm32_k${k}.lgb
+    python3 scripts/gen_fgemm32_col.py --kmax $k --load-bl0 --tight \\
+      --pad-a 96 --pad-b 96 --out kernels/fgemm32_k${k}_pad.lgb
+  done
+  python3 scripts/gen_fgemm32_col.py --kmax 2048 --no-col --load-bl0 --tight \\
+    --out kernels/fgemm32_k2048.lgb
+  python3 scripts/gen_fgemm32_col.py --kmax 2048 --no-col --load-bl0 --tight \\
+    --pad-a 96 --pad-b 96 --out kernels/fgemm32_k2048_pad.lgb
 """
 import argparse
 import sys
@@ -35,6 +52,18 @@ def main():
     ap.add_argument("--no-col", action="store_true", help="keep row-major block order")
     ap.add_argument("--load-bl0", action="store_true", help="set bl1(0) on K-loop load_v_flat_b128")
     ap.add_argument("--tight", action="store_true", help="use tightened 32-bit K-loop addressing")
+    ap.add_argument(
+        "--pad-a",
+        type=int,
+        default=0,
+        help="extra floats per packed-A row (host must pack with rows_pad = m_pad + pad)",
+    )
+    ap.add_argument(
+        "--pad-b",
+        type=int,
+        default=0,
+        help="extra floats per packed-B/C row (host must pack with n_pad = n_pad + pad)",
+    )
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -71,6 +100,27 @@ def main():
             + prologue[214:]
         )
         outer_target = 137
+
+    if args.pad_a:
+        stride_line = "v_srl_b32 p0, v154, v8, v6"
+        pos = prologue.index(stride_line)
+        prologue.insert(
+            pos + 1,
+            f"v_add_imm_u32 p0, v154, v154, 0x{args.pad_a & 0xFFFFFFFF:08x}",
+        )
+    if args.pad_b:
+        # Insert after the v20 (block-grid divisor) computation so the grid
+        # still derives from the unpadded n_pad; only strideB and the C row
+        # stride (both read v18 later) pick up the padding.
+        pos = next(
+            i
+            for i, l in enumerate(prologue)
+            if l.startswith("v_srl_b32 p0, v20,")
+        )
+        prologue.insert(
+            pos + 1,
+            f"v_add_imm_u32 p0, v18, v18, 0x{args.pad_b & 0xFFFFFFFF:08x}",
+        )
 
     if args.tight:
         preheader = [
@@ -185,7 +235,10 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         img = mk_lgb.build(TOOLS, body, Path(td), a)
     Path(args.out).write_bytes(img)
-    print(f"kmax={args.kmax} col={not args.no_col} bl0={args.load_bl0} tight={args.tight}: {len(img)} B, {len(body)} instrs")
+    print(
+        f"kmax={args.kmax} col={not args.no_col} bl0={args.load_bl0} tight={args.tight} "
+        f"pad_a={args.pad_a} pad_b={args.pad_b}: {len(img)} B, {len(body)} instrs"
+    )
 
 
 if __name__ == "__main__":

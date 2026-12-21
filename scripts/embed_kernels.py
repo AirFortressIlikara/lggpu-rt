@@ -21,7 +21,7 @@ DEFAULT_PATTERNS = [
     r"^gemm32_1024\.lgb$",
     r"^gemm32_k\d+\.lgb$",
     r"^gemm32_f32_k\d+\.lgb$",
-    r"^fgemm32_k\d+\.lgb$",
+    r"^fgemm32_k\d+(_pad)?\.lgb$",
 ]
 
 

@@ -63,6 +63,19 @@ inline int64_t pick_fgemm32_kmax(int64_t kc, bool allow_small_tiers = true) {
     return 0;
 }
 
+/* Packed fgemm32 row stride padding.  LG200 has no L2 and a small set-associative
+ * L1: a packed row stride of 8192 B (2048 floats) maps every K row onto the same
+ * cache sets, which costs up to ~30% on 2048-wide shapes.  Shapes whose m_pad or
+ * n_pad is a multiple of 2048 use the matching fgemm32_k*_pad.lgb kernel, which
+ * adds kFgemm32PadFloats to both packed row strides; the host packs with the same
+ * stride.  Smaller shapes keep the unpadded kernels (padding them measured neutral
+ * at 1024 and slower at 512). */
+inline constexpr int64_t kFgemm32PadFloats = 96;
+
+inline bool fgemm32_use_padded_kernel(int64_t m_pad, int64_t n_pad) {
+    return (m_pad % 2048) == 0 || (n_pad % 2048) == 0;
+}
+
 inline void stage_gemm32_epi(
     float* dst,
     uint64_t dst_va,
