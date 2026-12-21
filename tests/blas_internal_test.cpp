@@ -253,6 +253,14 @@ int main(void) {
     CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(512, 1024), "fgemm32 pad off small");
     CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(2048, 1024), "fgemm32 pad on m2048");
     CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 2048), "fgemm32 pad on n2048");
+    CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 1024, 512), "fgemm32 pad off k512");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 1024, 1024), "fgemm32 pad on k1024");
+    CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(512, 1024, 1024), "fgemm32 pad off k1024 one side");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 1024, 1792), "fgemm32 pad on k1792 both");
+    CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(768, 1024, 1792), "fgemm32 pad off k1792 one side");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(512, 1024, 2048), "fgemm32 pad on k2048 one side");
+    CHECK(lggpu::rt::gemm::fgemm32_use_padded_kernel(1024, 512, 2048), "fgemm32 pad on k2048 other side");
+    CHECK(!lggpu::rt::gemm::fgemm32_use_padded_kernel(768, 768, 2048), "fgemm32 pad off k2048 neither");
 
     {
         float epi[64 + 64 + 64] = {};

@@ -124,7 +124,7 @@ bool launch_fgemm32_tile_async(
     const int64_t kmax = lggpu::rt::gemm::pick_fgemm32_kmax(kc);
     if (kmax == 0) return false;
 
-    const bool use_pad = lggpu::rt::gemm::fgemm32_use_padded_kernel(m_pad, n_pad);
+    const bool use_pad = lggpu::rt::gemm::fgemm32_use_padded_kernel(m_pad, n_pad, kmax);
     const int64_t pad_floats = use_pad ? lggpu::rt::gemm::kFgemm32PadFloats : 0;
     const int64_t rows_pad_a = m_pad + pad_floats;
     const int64_t n_pad_b = n_pad + pad_floats;

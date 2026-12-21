@@ -66,14 +66,23 @@ inline int64_t pick_fgemm32_kmax(int64_t kc, bool allow_small_tiers = true) {
 /* Packed fgemm32 row stride padding.  LG200 has no L2 and a small set-associative
  * L1: a packed row stride of 8192 B (2048 floats) maps every K row onto the same
  * cache sets, which costs up to ~30% on 2048-wide shapes.  Shapes whose m_pad or
- * n_pad is a multiple of 2048 use the matching fgemm32_k*_pad.lgb kernel, which
- * adds kFgemm32PadFloats to both packed row strides; the host packs with the same
- * stride.  Smaller shapes keep the unpadded kernels (padding them measured neutral
- * at 1024 and slower at 512). */
+ * n_pad is a multiple of 2048 always use the matching fgemm32_k*_pad.lgb kernel,
+ * which adds kFgemm32PadFloats to both packed row strides; the host packs with the
+ * same stride.
+ *
+ * 1024-wide shapes were measured separately.  They gain when KMAX >= 2048 (one
+ * 1024-wide side is enough: 1024x2048x1024 +2.4%, 1024x2048x512 +6.7%,
+ * 512x2048x1024 +1.7%) and when both sides are 1024-wide for KMAX 1024/1792
+ * (1024^3 +0.6%, 1024x1792x1024 +2.0%).  With KMAX=1024 and only one 1024-wide
+ * side the same padding was 0.8..2.4% slower (512x1024x1024, 1024x1024x768,
+ * 1024x1024x512), and KMAX=512 was 1.5..5.2% slower on 1024-wide sides, so those
+ * cases keep the unpadded kernels. */
 inline constexpr int64_t kFgemm32PadFloats = 96;
 
-inline bool fgemm32_use_padded_kernel(int64_t m_pad, int64_t n_pad) {
-    return (m_pad % 2048) == 0 || (n_pad % 2048) == 0;
+inline bool fgemm32_use_padded_kernel(int64_t m_pad, int64_t n_pad, int64_t kmax = 0) {
+    if ((m_pad % 2048) == 0 || (n_pad % 2048) == 0) return true;
+    if (kmax >= 2048 && ((m_pad % 1024) == 0 || (n_pad % 1024) == 0)) return true;
+    return kmax >= 1024 && ((m_pad % 1024) == 0 && (n_pad % 1024) == 0);
 }
 
 inline void stage_gemm32_epi(
