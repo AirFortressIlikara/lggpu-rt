@@ -28,6 +28,8 @@ def branch_word(opcode, target_idx, cur_idx, pred=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--kmax", type=int, choices=[512, 1024, 1792, 2048], required=True)
+    ap.add_argument("--no-col", action="store_true", help="keep row-major block order")
+    ap.add_argument("--load-bl0", action="store_true", help="set bl1(0) on K-loop load_v_flat_b128")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -40,25 +42,36 @@ def main():
     assert src[1374] == "store_v_flat_b32 p0, v0-v1, s20-s21, bl1", src[1374]
     src[1374] = "store_v_flat_b32 p0, v102, v0-v1, s20-s21, bl1"
 
-    assert src[134] == "v_srl_b32 p0, v20, v18, v0", src[134]
-    assert src[136] == "v_mov_imm_b32 p0, v0, 0x00000003", src[136]
-    src_mod = (
-        src[:134]
-        + [
-            "v_mov_imm_b32 p0, v0, 0x00000016",
-            "v_srl_b32 p0, v20, v12, v0",
-        ]
-        + src[135:214]
-        + [
-            "v_mov_b32 p0, v5, v1",
-            "v_mov_b32 p0, v1, v4",
-            "v_mov_b32 p0, v4, v5",
-        ]
-        + src[214:]
-    )
-    o_czb = 1597 + 4
-    assert src_mod[o_czb].startswith("czb p1,"), src_mod[o_czb]
-    src_mod[o_czb] = branch_word("czb", 137, o_czb, pred="p1")
+    n_bl0 = 0
+    if args.load_bl0:
+        for i in range(422, 497):
+            if "load_v_flat_b128" in src[i]:
+                src[i] = src[i].replace(", bl1", ", bl1(0)")
+                n_bl0 += 1
+        assert n_bl0 == 24, n_bl0
+
+    if not args.no_col:
+        assert src[134] == "v_srl_b32 p0, v20, v18, v0", src[134]
+        assert src[136] == "v_mov_imm_b32 p0, v0, 0x00000003", src[136]
+        src_mod = (
+            src[:134]
+            + [
+                "v_mov_imm_b32 p0, v0, 0x00000016",
+                "v_srl_b32 p0, v20, v12, v0",
+            ]
+            + src[135:214]
+            + [
+                "v_mov_b32 p0, v5, v1",
+                "v_mov_b32 p0, v1, v4",
+                "v_mov_b32 p0, v4, v5",
+            ]
+            + src[214:]
+        )
+        o_czb = 1597 + 4
+        assert src_mod[o_czb].startswith("czb p1,"), src_mod[o_czb]
+        src_mod[o_czb] = branch_word("czb", 137, o_czb, pred="p1")
+    else:
+        src_mod = src
 
     class Args:
         pass
@@ -71,7 +84,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         img = mk_lgb.build(TOOLS, src_mod, Path(td), a)
     Path(args.out).write_bytes(img)
-    print(f"kmax={args.kmax} general-col: {len(img)} bytes, {len(src_mod)} instrs")
+    print(f"kmax={args.kmax} col={not args.no_col} load_bl0={n_bl0}: {len(img)} bytes, {len(src_mod)} instrs")
 
 
 if __name__ == "__main__":
