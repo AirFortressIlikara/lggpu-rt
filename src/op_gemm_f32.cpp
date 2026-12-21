@@ -8,6 +8,7 @@
 #include "rt_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -139,10 +140,13 @@ bool launch_fgemm32_tile_async(
     const size_t c_bytes = static_cast<size_t>(m_pad + pad_rows) * static_cast<size_t>(n_pad) * 4u;
     const size_t t_bytes = 64u << 10;
 
+    const bool f32_trace = lggpu_rt_env_str("LGGPU_F32_TRACE") != nullptr;
+    const auto t0 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (pending[slot].valid) {
         if (!ring->wait_slot(slot)) return false;
         writeback_fgemm32_slot(slot, pending);
     }
+    const auto t1 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (!ensure_bo(&g_f32.a[slot], &g_f32.a_bytes[slot], a_bytes) ||
         !ensure_bo(&g_f32.c[slot], &g_f32.c_bytes[slot], c_bytes) ||
@@ -183,6 +187,7 @@ bool launch_fgemm32_tile_async(
         }
     }
 
+    const auto t2 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::memset(g_f32.tickets[slot]->cpu, 0, t_bytes);
 
     float* a_dst = static_cast<float*>(g_f32.a[slot]->cpu);
@@ -193,6 +198,7 @@ bool launch_fgemm32_tile_async(
             0,
             static_cast<size_t>(kmax - kc) * static_cast<size_t>(m_pad) * 4u);
     }
+    const auto t3 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     const uint32_t ka_hdr = lggpu_rt_kernel_kernarg_bytes(img);
     std::vector<uint8_t> ka(ka_hdr + 16u, 0);
@@ -218,6 +224,15 @@ bool launch_fgemm32_tile_async(
     if (!ring->submit_slot(slot, &lp)) return false;
 
     pending[slot] = PendingFGemmTile{true, m, nc, n_pad, c_dst, ldc, accumulate};
+    if (f32_trace) {
+        const auto us = [](auto a, auto b) {
+            return std::chrono::duration<double, std::micro>(b - a).count();
+        };
+        std::fprintf(stderr, "fgemm32 tile m=%lld nc=%lld kc=%lld kmax=%lld | wait_wb=%.0f us alloc_bpack=%.0f us apack=%.0f us submit=%.0f us\n",
+                     static_cast<long long>(m), static_cast<long long>(nc),
+                     static_cast<long long>(kc), static_cast<long long>(kmax),
+                     us(t0, t1), us(t1, t2), us(t2, t3), us(t3, std::chrono::steady_clock::now()));
+    }
     return true;
 }
 
@@ -262,9 +277,19 @@ bool run_fgemm32_core(
         }
     }
     unsigned drain_slot = 0u;
+    const bool f32_trace = lggpu_rt_env_str("LGGPU_F32_TRACE") != nullptr;
     while (ring.pop_oldest_armed(&drain_slot)) {
+        const auto dw0 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (lggpu_rt_wait_slot(drain_slot) != 0) return false;
+        const auto dw1 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         writeback_fgemm32_slot(drain_slot, pending);
+        if (f32_trace) {
+            const auto dw2 = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "fgemm32 drain slot=%u | gpu_wait=%.0f us wb=%.0f us\n",
+                         drain_slot,
+                         std::chrono::duration<double, std::micro>(dw1 - dw0).count(),
+                         std::chrono::duration<double, std::micro>(dw2 - dw1).count());
+        }
     }
     return true;
 }
