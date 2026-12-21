@@ -110,6 +110,48 @@ void lggpu_dequant_nbits_strip_f32(
                     zp = static_cast<float>(zero_points[ni * k_blocks + kb]);
                 }
             }
+            if (bits == 4 && (block_size & 7) == 0) {
+#if defined(__loongarch_sx)
+                const v4f vzp = {zp, zp, zp, zp};
+                const v4f vs = {s, s, s, s};
+                const int64_t k_base = kb * block_size;
+                for (int64_t v = 0; v < block_size; v += 8) {
+                    uint32_t w = 0;
+                    std::memcpy(&w, blk + (v >> 1), 4);
+                    const v4i lo_i = {
+                        static_cast<int32_t>(w & 0xfu),
+                        static_cast<int32_t>((w >> 4) & 0xfu),
+                        static_cast<int32_t>((w >> 8) & 0xfu),
+                        static_cast<int32_t>((w >> 12) & 0xfu)};
+                    const v4i hi_i = {
+                        static_cast<int32_t>((w >> 16) & 0xfu),
+                        static_cast<int32_t>((w >> 20) & 0xfu),
+                        static_cast<int32_t>((w >> 24) & 0xfu),
+                        static_cast<int32_t>((w >> 28) & 0xfu)};
+                    const v4f lo_f = (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(lo_i))) - vzp) * vs;
+                    const v4f hi_f = (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(hi_i))) - vzp) * vs;
+                    float* dst = out_kn + (k_base + v) * strip_n + j;
+                    dst[0 * strip_n] = lo_f[0];
+                    dst[1 * strip_n] = lo_f[1];
+                    dst[2 * strip_n] = lo_f[2];
+                    dst[3 * strip_n] = lo_f[3];
+                    dst[4 * strip_n] = hi_f[0];
+                    dst[5 * strip_n] = hi_f[1];
+                    dst[6 * strip_n] = hi_f[2];
+                    dst[7 * strip_n] = hi_f[3];
+                }
+                continue;
+#else
+                const int64_t k_base = kb * block_size;
+                for (int64_t v = 0; v < block_size; v += 2) {
+                    const uint8_t packed_byte = blk[v >> 1];
+                    float* dst = out_kn + (k_base + v) * strip_n + j;
+                    dst[0] = (static_cast<float>(packed_byte & 0xfu) - zp) * s;
+                    dst[strip_n] = (static_cast<float>(packed_byte >> 4) - zp) * s;
+                }
+                continue;
+#endif
+            }
             for (int64_t v = 0; v < block_size; ++v) {
                 const int64_t bit = v * bits;
                 const int64_t byte = bit >> 3;

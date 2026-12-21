@@ -227,6 +227,24 @@ void test_ort_and_gemv_pack_extensions() {
               std::fabs(dqs_out[2] - (-0.75f)) < 1e-6f && std::fabs(dqs_out[3] - 0.25f) < 1e-6f,
           "dequant_nbits_strip_f32 packed zp + col0");
 
+    // Verify 4-bit block_size=32 fast LSX/byte-pair path matches scalar formula.
+    std::vector<uint8_t> dqs32_w(2 * 16);
+    for (size_t i = 0; i < dqs32_w.size(); ++i) dqs32_w[i] = static_cast<uint8_t>((i * 53 + 7) & 0xffu);
+    const float dqs32_s[2] = {0.25f, 0.5f};
+    const uint8_t dqs32_zp[2] = {6u, 9u};
+    std::vector<float> dqs32_out(32 * 2, 0.0f);
+    lggpu_dequant_nbits_strip_f32(dqs32_w.data(), dqs32_s, dqs32_zp, 0, 1, 4, 32, 0, 2, dqs32_out.data());
+    bool dqs32_ok = true;
+    for (int col = 0; col < 2; ++col) {
+        for (int v = 0; v < 32; ++v) {
+            const uint8_t b = dqs32_w[col * 16 + (v >> 1)];
+            const int q = (v & 1) ? (b >> 4) : (b & 0xf);
+            const float expect = (static_cast<float>(q) - static_cast<float>(dqs32_zp[col])) * dqs32_s[col];
+            if (std::fabs(dqs32_out[v * 2 + col] - expect) > 1e-6f) dqs32_ok = false;
+        }
+    }
+    CHECK(dqs32_ok, "dequant_nbits_strip_f32 block_size=32 fast path");
+
     /* 5. lggpu_unpack_gemv_i4_q4 & lggpu_unpack_gemv_scales_f32 roundtrip (k=128, n=4) */
     std::vector<uint8_t> i4_orig(4 * 64);
     for (size_t i = 0; i < i4_orig.size(); ++i) i4_orig[i] = static_cast<uint8_t>((i * 41 + 3) & 0xffu);
