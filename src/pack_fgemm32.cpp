@@ -33,6 +33,33 @@ void pack_fgemm32_k_major_transposed(
             float* d2 = dst + (kk0 + 2) * rows_pad;
             float* d3 = dst + (kk0 + 3) * rows_pad;
             int64_t r = 0;
+#if defined(__loongarch_sx)
+            // Stage 64 floats per output row in L1 so writes to GTT/WC memory
+            // are sequential 256-byte bursts instead of striping 4 pages apart.
+            constexpr int64_t kChunk = 64;
+            alignas(32) float buf[4][kChunk];
+            for (; r + kChunk <= rows; r += kChunk) {
+                for (int64_t off = 0; off < kChunk; off += 4) {
+                    const int64_t rr = r + off;
+                    const __m128i r0 = __lsx_vld(src + (rr + 0) * ld_src + kk0, 0);
+                    const __m128i r1 = __lsx_vld(src + (rr + 1) * ld_src + kk0, 0);
+                    const __m128i r2 = __lsx_vld(src + (rr + 2) * ld_src + kk0, 0);
+                    const __m128i r3 = __lsx_vld(src + (rr + 3) * ld_src + kk0, 0);
+                    const __m128i t0 = __lsx_vilvl_w(r1, r0);
+                    const __m128i t1 = __lsx_vilvh_w(r1, r0);
+                    const __m128i t2 = __lsx_vilvl_w(r3, r2);
+                    const __m128i t3 = __lsx_vilvh_w(r3, r2);
+                    __lsx_vst(__lsx_vilvl_d(t2, t0), &buf[0][off], 0);
+                    __lsx_vst(__lsx_vilvh_d(t2, t0), &buf[1][off], 0);
+                    __lsx_vst(__lsx_vilvl_d(t3, t1), &buf[2][off], 0);
+                    __lsx_vst(__lsx_vilvh_d(t3, t1), &buf[3][off], 0);
+                }
+                std::memcpy(d0 + r, buf[0], sizeof(buf[0]));
+                std::memcpy(d1 + r, buf[1], sizeof(buf[1]));
+                std::memcpy(d2 + r, buf[2], sizeof(buf[2]));
+                std::memcpy(d3 + r, buf[3], sizeof(buf[3]));
+            }
+#endif
             for (; r + 4 <= rows; r += 4) {
 #if defined(__loongarch_sx)
                 const float* s0 = src + (r + 0) * ld_src + kk0;
