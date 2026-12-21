@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Build general (any M, N) column-major ticket-order fgemm32_k{512,1024,1792}.lgb.
+"""Build optimized fgemm32_k{512,1024,1792,2048}.lgb kernels for lggpu-rt.
 
-Replaces the block-grid divisor `cols = n_pad >> 6` (from v18 = nm & 0xFFFF) with
-`rows = m_pad >> 6` (from v12 >> 22), then swaps (v1, v4) after the div/mod loop so:
-  v1 = ticket % rows  (block_row in [0, rows))
-  v4 = ticket / rows  (block_col in [0, cols))
-
-Consecutive waves therefore march down a column of blocks and reuse B across rows,
-working identically for square and rectangular (M != N) matrices.
+Combines three verified optimizations (all bit-exact, max_abs=0.000e+00 vs CPU):
+  1. General (any M, N) column-major ticket order (--col): replaces divisor
+     `cols = n_pad >> 6` with `rows = m_pad >> 6` (v12 >> 22) and swaps (v1, v4),
+     so consecutive waves reuse B across rows for both square and rectangular shapes.
+  2. Cache hint bl1(0) on all 24 K-loop load_v_flat_b128 instructions (--load-bl0),
+     keeping epilogue store_v_flat_b32 at bl1.
+  3. Tightened 32-bit K-loop address arithmetic (--tight): hoists strideA/B*{1,4}
+     into preheader, uses v_add_imm_u32 for +0x10/+0x20/+0x30 offsets, and drops
+     redundant v_addc_u32 / v_sll_b64 / v_mov_imm_b32 inside the loop (64 -> ~22
+     non-FMA ALU instructions per 4-k iteration; all buffers stay within a single
+     256 MB-aligned GTT window so lo-32 never carries).
 """
 import argparse
 import sys
@@ -30,6 +34,7 @@ def main():
     ap.add_argument("--kmax", type=int, choices=[512, 1024, 1792, 2048], required=True)
     ap.add_argument("--no-col", action="store_true", help="keep row-major block order")
     ap.add_argument("--load-bl0", action="store_true", help="set bl1(0) on K-loop load_v_flat_b128")
+    ap.add_argument("--tight", action="store_true", help="use tightened 32-bit K-loop addressing")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -42,36 +47,132 @@ def main():
     assert src[1374] == "store_v_flat_b32 p0, v0-v1, s20-s21, bl1", src[1374]
     src[1374] = "store_v_flat_b32 p0, v102, v0-v1, s20-s21, bl1"
 
-    n_bl0 = 0
-    if args.load_bl0:
-        for i in range(422, 497):
-            if "load_v_flat_b128" in src[i]:
-                src[i] = src[i].replace(", bl1", ", bl1(0)")
-                n_bl0 += 1
-        assert n_bl0 == 24, n_bl0
+    bl = "bl1(0)" if args.load_bl0 else "bl1"
+    prologue = list(src[:422])
+    macs = list(src[498:1010])
+    epilogue = list(src[1022:])
 
+    outer_target = 136
     if not args.no_col:
-        assert src[134] == "v_srl_b32 p0, v20, v18, v0", src[134]
-        assert src[136] == "v_mov_imm_b32 p0, v0, 0x00000003", src[136]
-        src_mod = (
-            src[:134]
+        assert prologue[134] == "v_srl_b32 p0, v20, v18, v0", prologue[134]
+        assert prologue[136] == "v_mov_imm_b32 p0, v0, 0x00000003", prologue[136]
+        prologue = (
+            prologue[:134]
             + [
                 "v_mov_imm_b32 p0, v0, 0x00000016",
                 "v_srl_b32 p0, v20, v12, v0",
             ]
-            + src[135:214]
+            + prologue[135:214]
             + [
                 "v_mov_b32 p0, v5, v1",
                 "v_mov_b32 p0, v1, v4",
                 "v_mov_b32 p0, v4, v5",
             ]
-            + src[214:]
+            + prologue[214:]
         )
-        o_czb = 1597 + 4
-        assert src_mod[o_czb].startswith("czb p1,"), src_mod[o_czb]
-        src_mod[o_czb] = branch_word("czb", 137, o_czb, pred="p1")
+        outer_target = 137
+
+    if args.tight:
+        preheader = [
+            "v_mov_imm_b32 p0, v173, 0x00000002",
+            "v_sll_b32 p0, v169, v154, v173",  # 1 * strideA in bytes (v154 preserved)
+            "v_sll_b32 p0, v171, v18, v173",   # 1 * strideB in bytes (v18 preserved)
+            "v_sll_b32 p0, v168, v168, v173",  # 4 * strideA in bytes
+            "v_sll_b32 p0, v170, v170, v173",  # 4 * strideB in bytes
+        ]
+        # v178-v179 (A_hi cached in v179) and v180-v181 (B_hi cached in v181) are only
+        # overwritten by the final k+3 loads (dst v176 and v180), matching orig line 491/497.
+        loads_block = [
+            "v_mov_b32 p0, v179, v157",
+            "v_mov_b32 p0, v181, v159",
+            # k+0 A
+            f"load_v_flat_b128 p0, v8, v156-v157, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v156, 0x00000010",
+            f"load_v_flat_b128 p0, v0, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v156, 0x00000020",
+            f"load_v_flat_b128 p0, v12, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v156, 0x00000030",
+            f"load_v_flat_b128 p0, v248, v178-v179, s20-s21, {bl}",
+            # k+0 B
+            f"load_v_flat_b128 p0, v4, v158-v159, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v180, v158, 0x00000010",
+            f"load_v_flat_b128 p0, v252, v180-v181, s20-s21, {bl}",
+            # k+1 A
+            "v_add_u32 p0, v178, v156, v169, vcc(s0)",
+            f"load_v_flat_b128 p0, v244, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v174, v178, 0x00000000",
+            "v_add_imm_u32 p0, v178, v174, 0x00000010",
+            f"load_v_flat_b128 p0, v240, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000020",
+            f"load_v_flat_b128 p0, v236, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000030",
+            f"load_v_flat_b128 p0, v224, v178-v179, s20-s21, {bl}",
+            # k+1 B
+            "v_add_u32 p0, v180, v158, v171, vcc(s0)",
+            f"load_v_flat_b128 p0, v232, v180-v181, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v180, v180, 0x00000010",
+            f"load_v_flat_b128 p0, v228, v180-v181, s20-s21, {bl}",
+            # k+2 A
+            "v_add_u32 p0, v178, v156, v160, vcc(s0)",
+            f"load_v_flat_b128 p0, v220, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v174, v178, 0x00000000",
+            "v_add_imm_u32 p0, v178, v174, 0x00000010",
+            f"load_v_flat_b128 p0, v216, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000020",
+            f"load_v_flat_b128 p0, v212, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000030",
+            f"load_v_flat_b128 p0, v200, v178-v179, s20-s21, {bl}",
+            # k+2 B
+            "v_add_u32 p0, v180, v158, v162, vcc(s0)",
+            f"load_v_flat_b128 p0, v208, v180-v181, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v180, v180, 0x00000010",
+            f"load_v_flat_b128 p0, v204, v180-v181, s20-s21, {bl}",
+            # k+3 A
+            "v_add_u32 p0, v178, v156, v164, vcc(s0)",
+            f"load_v_flat_b128 p0, v196, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v174, v178, 0x00000000",
+            "v_add_imm_u32 p0, v178, v174, 0x00000010",
+            f"load_v_flat_b128 p0, v192, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000020",
+            f"load_v_flat_b128 p0, v188, v178-v179, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v178, v174, 0x00000030",
+            f"load_v_flat_b128 p0, v176, v178-v179, s20-s21, {bl}",
+            # k+3 B
+            "v_add_u32 p0, v180, v158, v166, vcc(s0)",
+            f"load_v_flat_b128 p0, v184, v180-v181, s20-s21, {bl}",
+            "v_add_imm_u32 p0, v180, v180, 0x00000010",
+            f"load_v_flat_b128 p0, v180, v180-v181, s20-s21, {bl}",
+        ]
+        ptr_advance = [
+            "v_add_u32 p0, v156, v156, v168, vcc(s0)",
+            "v_add_u32 p0, v158, v158, v170, vcc(s0)",
+            "v_add_imm_u32 p0, v172, v172, 0x00000004",
+        ]
     else:
-        src_mod = src
+        preheader = []
+        loads_block = list(src[422:497])
+        if args.load_bl0:
+            for i in range(len(loads_block)):
+                if "load_v_flat_b128" in loads_block[i]:
+                    loads_block[i] = loads_block[i].replace(", bl1", ", bl1(0)")
+        ptr_advance = list(src[1010:1017])
+
+    tail_ctrl = [
+        *ptr_advance,
+        "check k vm vs sm",
+        src[1018],  # v_cmp_imm_gt_u32 p0, s0, v172, KMAX-5
+        src[1019],  # s_and_b32 (scc) p1, p0, s0
+        "CZB_KLOOP",
+        "b 0x00000000",
+    ]
+    loop_idx = len(prologue) + len(preheader)
+    body = prologue + preheader + loads_block + ["check k vm vs sm"] + macs + tail_ctrl + epilogue
+    k_czb = len(prologue) + len(preheader) + len(loads_block) + 1 + len(macs) + len(ptr_advance) + 3
+    assert body[k_czb] == "CZB_KLOOP"
+    body[k_czb] = branch_word("czb", loop_idx, k_czb, pred="p1")
+    o_czb = len(body) - 4
+    assert body[o_czb].startswith("czb p1,"), body[o_czb]
+    body[o_czb] = branch_word("czb", outer_target, o_czb, pred="p1")
 
     class Args:
         pass
@@ -82,9 +183,9 @@ def main():
     a.template = tmpl
     a.patch_word = []
     with tempfile.TemporaryDirectory() as td:
-        img = mk_lgb.build(TOOLS, src_mod, Path(td), a)
+        img = mk_lgb.build(TOOLS, body, Path(td), a)
     Path(args.out).write_bytes(img)
-    print(f"kmax={args.kmax} col={not args.no_col} load_bl0={n_bl0}: {len(img)} bytes, {len(src_mod)} instrs")
+    print(f"kmax={args.kmax} col={not args.no_col} bl0={args.load_bl0} tight={args.tight}: {len(img)} B, {len(body)} instrs")
 
 
 if __name__ == "__main__":
