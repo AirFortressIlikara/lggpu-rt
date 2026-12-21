@@ -218,6 +218,15 @@ void test_ort_and_gemv_pack_extensions() {
     CHECK(std::fabs(dq_out[0] - (-0.5f)) < 1e-6f && std::fabs(dq_out[1] - 0.5f) < 1e-6f,
           "dequant_nbits_f32");
 
+    const uint8_t dqs_w[4] = {0x00u, 0x00u, 0x73u, 0x95u}; // col0 dummy; col1 kb0=(3,7), kb1=(5,9)
+    const float dqs_s[4] = {1.0f, 1.0f, 0.5f, 0.25f};
+    const uint8_t dqs_zp[2] = {0x00u, 0x84u}; // col1 4-bit packed: kb0=4, kb1=8
+    float dqs_out[4]{};
+    lggpu_dequant_nbits_strip_f32(dqs_w, dqs_s, dqs_zp, 1, 2, 4, 2, 1, 1, dqs_out);
+    CHECK(std::fabs(dqs_out[0] - (-0.5f)) < 1e-6f && std::fabs(dqs_out[1] - 1.5f) < 1e-6f &&
+              std::fabs(dqs_out[2] - (-0.75f)) < 1e-6f && std::fabs(dqs_out[3] - 0.25f) < 1e-6f,
+          "dequant_nbits_strip_f32 packed zp + col0");
+
     /* 5. lggpu_unpack_gemv_i4_q4 & lggpu_unpack_gemv_scales_f32 roundtrip (k=128, n=4) */
     std::vector<uint8_t> i4_orig(4 * 64);
     for (size_t i = 0; i < i4_orig.size(); ++i) i4_orig[i] = static_cast<uint8_t>((i * 41 + 3) & 0xffu);

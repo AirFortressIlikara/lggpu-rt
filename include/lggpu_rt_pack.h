@@ -337,6 +337,18 @@ void lggpu_pack_nbits_chunk(
     float* s_plane,
     uint8_t* z_plane);
 
+void lggpu_dequant_nbits_strip_f32(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int zp_packed,
+    int64_t k_blocks,
+    int64_t bits,
+    int64_t block_size,
+    int64_t col0,
+    int64_t strip_n,
+    float* out_kn);
+
 void lggpu_dequant_nbits_f32(
     const uint8_t* packed,
     const float* scales,

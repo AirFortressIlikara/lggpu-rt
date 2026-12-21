@@ -1645,6 +1645,57 @@ void lggpu_pack_nbits_chunk(
     }
 }
 
+void lggpu_dequant_nbits_strip_f32(
+    const uint8_t* packed,
+    const float* scales,
+    const uint8_t* zero_points,
+    int zp_packed,
+    int64_t k_blocks,
+    int64_t bits,
+    int64_t block_size,
+    int64_t col0,
+    int64_t strip_n,
+    float* out_kn) {
+    const int64_t blob = block_size * bits / 8;
+    const uint32_t mask = (uint32_t{1} << bits) - 1u;
+    const int64_t zp_row_bytes = (k_blocks * bits + 7) / 8;
+    const float default_zp = static_cast<float>(int64_t{1} << (bits - 1));
+    for (int64_t j = 0; j < strip_n; ++j) {
+        const int64_t ni = col0 + j;
+        const uint8_t* row = packed + ni * k_blocks * blob;
+        for (int64_t kb = 0; kb < k_blocks; ++kb) {
+            const uint8_t* blk = row + kb * blob;
+            const float s = scales[ni * k_blocks + kb];
+            float zp = default_zp;
+            if (zero_points != nullptr) {
+                if (zp_packed != 0) {
+                    const int64_t bit = kb * bits;
+                    const int64_t byte = bit >> 3;
+                    const uint32_t shift = static_cast<uint32_t>(bit & 7);
+                    const uint32_t w = static_cast<uint32_t>(zero_points[ni * zp_row_bytes + byte]) |
+                        (static_cast<uint32_t>(
+                             byte + 1 < zp_row_bytes ? zero_points[ni * zp_row_bytes + byte + 1] : 0) <<
+                         8);
+                    zp = static_cast<float>((w >> shift) & mask);
+                } else {
+                    zp = static_cast<float>(zero_points[ni * k_blocks + kb]);
+                }
+            }
+            for (int64_t v = 0; v < block_size; ++v) {
+                const int64_t bit = v * bits;
+                const int64_t byte = bit >> 3;
+                const uint32_t shift = static_cast<uint32_t>(bit & 7);
+                const uint32_t window =
+                    static_cast<uint32_t>(blk[byte]) |
+                    (static_cast<uint32_t>(byte + 1 < blob ? blk[byte + 1] : 0) << 8);
+                const uint32_t value = (window >> shift) & mask;
+                out_kn[(kb * block_size + v) * strip_n + j] =
+                    (static_cast<float>(value) - zp) * s;
+            }
+        }
+    }
+}
+
 void lggpu_dequant_nbits_f32(
     const uint8_t* packed,
     const float* scales,
@@ -1654,30 +1705,8 @@ void lggpu_dequant_nbits_f32(
     int64_t bits,
     int64_t block_size,
     float* out_kn) {
-    const int64_t blob = block_size * bits / 8;
-    const uint32_t mask = (uint32_t{1} << bits) - 1u;
-    const float default_zp = static_cast<float>(int64_t{1} << (bits - 1));
-    for (int64_t ni = 0; ni < n; ++ni) {
-        const uint8_t* row = packed + ni * k_blocks * blob;
-        for (int64_t kb = 0; kb < k_blocks; ++kb) {
-            const uint8_t* blk = row + kb * blob;
-            const float s = scales[ni * k_blocks + kb];
-            const float zp = zero_points != nullptr
-                ? static_cast<float>(zero_points[ni * k_blocks + kb])
-                : default_zp;
-            for (int64_t v = 0; v < block_size; ++v) {
-                const int64_t bit = v * bits;
-                const int64_t byte = bit >> 3;
-                const uint32_t shift = static_cast<uint32_t>(bit & 7);
-                const uint32_t window =
-                    static_cast<uint32_t>(blk[byte]) |
-                    (static_cast<uint32_t>(byte + 1 < blob ? blk[byte + 1] : 0) << 8);
-                const uint32_t value = (window >> shift) & mask;
-                out_kn[(kb * block_size + v) * n + ni] =
-                    (static_cast<float>(value) - zp) * s;
-            }
-        }
-    }
+    lggpu_dequant_nbits_strip_f32(
+        packed, scales, zero_points, 0, k_blocks, bits, block_size, 0, n, out_kn);
 }
 
 void lggpu_unpack_gemv_i4_q4(
