@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 import os
 import pathlib
 import re
@@ -69,5 +70,8 @@ for out_name, src_name, kern_name, opts, exp_stores in SPECS:
     n_chk = sum(1 for l in dlines if l.startswith("check"))
     n_mulhi = sum(1 for l in dlines if "v_mul_hi" in l)
     max_v = max((int(m) for l in dlines for m in re.findall(r"\bv(\d+)\b", l)), default=0)
-    print(f"built {lgb.name}: bytes={len(b)} insns={len(dlines)} max_v={max_v} chk={n_chk} stores={n_st} mulhi={n_mulhi}")
+    print(
+        f"built {lgb.name}: bytes={len(b)} insns={len(dlines)} max_v={max_v} "
+        f"chk={n_chk} stores={n_st} mulhi={n_mulhi}"
+    )
     assert n_st == exp_stores, f"unexpected stores={n_st} (expected {exp_stores}) in {out_name}"

@@ -176,6 +176,123 @@ inline void writeback_fgemm32_tile(
         c_src, m, nc, n_pad, c_dst, ldc, accumulate ? 1 : 0, bias_row);
 }
 
+/* 128x128 / 16-k-chunk fgemm32 (two waves per VU).
+ *
+ * A_pack[br][kb][kl][j][r] = A[br*128 + 8*r + j][kb*16 + kl]
+ * B_pack[bc][kb][kl][p][half][c][j2]
+ *     = B[kb*16 + kl][bc*128 + 64*half + 8*c + 2*p + j2]
+ *
+ * The kernel's final staging read goes two chunks past the pack, so the
+ * caller must allocate kFgemm32_128x128PadFloats (16 KiB) of zeroed tail
+ * after each pack.  The pack functions write the data region in full
+ * (including zeros for rows/columns beyond m/n/k). */
+inline constexpr int64_t kFgemm32_128x128ChunkFloats = 2048;
+inline constexpr int64_t kFgemm32_128x128PadFloats = 4096;
+
+inline int64_t fgemm32_128x128_nbr(int64_t m) { return (m + 127) / 128; }
+inline int64_t fgemm32_128x128_nbc(int64_t n) { return (n + 127) / 128; }
+inline int64_t fgemm32_128x128_nchunks(int64_t k) { return (k + 15) / 16; }
+
+inline int64_t fgemm32_128x128_pack_a_floats(int64_t nbr, int64_t nchunks) {
+    return nbr * nchunks * kFgemm32_128x128ChunkFloats + kFgemm32_128x128PadFloats;
+}
+
+inline int64_t fgemm32_128x128_pack_b_floats(int64_t nbc, int64_t nchunks) {
+    return nbc * nchunks * kFgemm32_128x128ChunkFloats + kFgemm32_128x128PadFloats;
+}
+
+inline void pack_fgemm32_128x128_a(
+    const float* __restrict__ a,
+    int64_t m,
+    int64_t k,
+    int64_t lda,
+    int64_t nbr,
+    int64_t nchunks,
+    float* __restrict__ dst) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t br = 0; br < nbr; ++br) {
+        float* d = dst + static_cast<size_t>(br) * static_cast<size_t>(nchunks) *
+                              kFgemm32_128x128ChunkFloats;
+        for (int64_t kb = 0; kb < nchunks; ++kb) {
+            for (int64_t kl = 0; kl < 16; ++kl) {
+                const int64_t col = kb * 16 + kl;
+                for (int64_t j = 0; j < 8; ++j) {
+                    for (int64_t r = 0; r < 16; ++r) {
+                        const int64_t row = br * 128 + 8 * r + j;
+                        const float v = (row < m && col < k)
+                            ? a[static_cast<size_t>(row) * static_cast<size_t>(lda) +
+                                static_cast<size_t>(col)]
+                            : 0.0f;
+                        *d++ = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline void pack_fgemm32_128x128_b(
+    const float* __restrict__ b,
+    int64_t k,
+    int64_t n,
+    int64_t ldb,
+    bool b_trans_nk,
+    int64_t nbc,
+    int64_t nchunks,
+    float* __restrict__ dst) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t bc = 0; bc < nbc; ++bc) {
+        float* d = dst + static_cast<size_t>(bc) * static_cast<size_t>(nchunks) *
+                              kFgemm32_128x128ChunkFloats;
+        for (int64_t kb = 0; kb < nchunks; ++kb) {
+            for (int64_t kl = 0; kl < 16; ++kl) {
+                const int64_t row = kb * 16 + kl;
+                for (int64_t p = 0; p < 4; ++p) {
+                    for (int64_t half = 0; half < 2; ++half) {
+                        for (int64_t c = 0; c < 8; ++c) {
+                            for (int64_t j2 = 0; j2 < 2; ++j2) {
+                                const int64_t col =
+                                    bc * 128 + 64 * half + 8 * c + 2 * p + j2;
+                                float v = 0.0f;
+                                if (row < k && col < n) {
+                                    v = b_trans_nk
+                                        ? b[static_cast<size_t>(col) * static_cast<size_t>(ldb) +
+                                            static_cast<size_t>(row)]
+                                        : b[static_cast<size_t>(row) * static_cast<size_t>(ldb) +
+                                            static_cast<size_t>(col)];
+                                }
+                                *d++ = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline void writeback_fgemm32_128x128(
+    const float* __restrict__ c_src,
+    int64_t m,
+    int64_t n,
+    int64_t c_stride,
+    float* __restrict__ c_dst,
+    int64_t ldc) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t r = 0; r < m; ++r) {
+        std::memcpy(
+            c_dst + static_cast<size_t>(r) * static_cast<size_t>(ldc),
+            c_src + static_cast<size_t>(r) * static_cast<size_t>(c_stride),
+            static_cast<size_t>(n) * sizeof(float));
+    }
+}
+
 template <typename PrepBFn, typename LaunchTileFn, typename AddInplaceFn>
 inline bool run_fgemm32_tiled_host_accum(
     int64_t m,

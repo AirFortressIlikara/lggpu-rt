@@ -196,3 +196,25 @@ bool lggpu_rt_kernel_build_kernarg(
     return lggpu_rt_image_build_kernarg(
         img->header.data(), &hdr, args, n_args, out, out_bytes, true, items, groups, wg);
 }
+
+const lggpu_kernel_image* lggpu_rt_jit_load_opencl(
+    const char* source,
+    const char* kernel_name,
+    const char* options,
+    uint32_t abi_version,
+    const char* cache_dir,
+    char* err_buf,
+    size_t err_cap) {
+    char path_buf[1024] = {};
+    size_t sz = 0;
+    if (!lggpu_rt_jit_compile_opencl(
+            source, kernel_name, options, abi_version, cache_dir,
+            path_buf, sizeof(path_buf), &sz, err_buf, err_cap)) {
+        return nullptr;
+    }
+    const lggpu_kernel_image* img = lggpu_rt_load_kernel(path_buf);
+    if (!img && err_buf && err_cap > 0) {
+        std::snprintf(err_buf, err_cap, "lggpu-jit: lggpu_rt_load_kernel() failed on compiled .lgb");
+    }
+    return img;
+}

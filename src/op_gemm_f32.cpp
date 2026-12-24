@@ -25,9 +25,16 @@ struct FGemm32State {
     size_t b_bytes[2] = {};
     lggpu_bo* c[2] = {};
     size_t c_bytes[2] = {};
+    lggpu_bo* a128 = nullptr;
+    size_t a128_bytes = 0;
+    lggpu_bo* b128 = nullptr;
+    size_t b128_bytes = 0;
+    lggpu_bo* c128 = nullptr;
+    size_t c128_bytes = 0;
     lggpu_bo* tickets[2] = {};
     size_t t_bytes[2] = {};
     lggpu::rt::cache::BTileF32Cache<lggpu_bo*> b_cache;
+    lggpu::rt::cache::BTileF32Cache<lggpu_bo*> b128_cache;
     bool hooks_registered = false;
 } g_f32;
 
@@ -49,19 +56,23 @@ void f32_before_evict() {
 
 void f32_invalidate_range_cb(const void* lo, size_t size, void* /*user*/) {
     std::lock_guard<std::mutex> lk(g_f32.mu);
-    if (g_f32.b_cache.entries.empty()) return;
+    if (g_f32.b_cache.entries.empty() && g_f32.b128_cache.entries.empty()) return;
     lggpu_rt_sync();
     if (lo == nullptr) {
         g_f32.b_cache.clear(drop_f32_bo);
+        g_f32.b128_cache.clear(drop_f32_bo);
         return;
     }
     const uintptr_t plo = reinterpret_cast<uintptr_t>(lo);
     g_f32.b_cache.invalidate_range(plo, plo + size, drop_f32_bo);
+    g_f32.b128_cache.invalidate_range(plo, plo + size, drop_f32_bo);
 }
 
 size_t f32_trim_cb(size_t target_bytes, void* /*user*/) {
     std::lock_guard<std::mutex> lk(g_f32.mu);
-    return g_f32.b_cache.trim(target_bytes, drop_f32_bo, f32_before_evict);
+    const size_t after_old = g_f32.b_cache.trim(target_bytes, drop_f32_bo, f32_before_evict);
+    const size_t target_new = (after_old >= target_bytes) ? 0 : (target_bytes - after_old);
+    return after_old + g_f32.b128_cache.trim(target_new, drop_f32_bo, f32_before_evict);
 }
 
 void ensure_f32_cache_hooks_locked() {
@@ -163,30 +174,8 @@ bool launch_fgemm32_tile_async(
         return false;
     }
 
-    lggpu_bo* b_bo = nullptr;
-    const size_t b_cap = f32_bcache_cap_bytes();
-    if (b_cache_ok && b_cap > 0) {
-        ensure_f32_cache_hooks_locked();
-        b_bo = g_f32.b_cache.get_or_insert(
-            b_root, b_sub_elems, kc, nc, kmax, n_pad_b, ldb, b_trans_nk, b_cap,
-            [](size_t want) -> lggpu_bo* { return lggpu_rt_alloc_gtt(want, false); },
-            [&](lggpu_bo* bo, size_t /*want*/) {
-                float* b_dst = static_cast<float*>(bo->cpu);
-                lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
-                if (kmax > kc) {
-                    std::memset(
-                        b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad_b),
-                        0,
-                        static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad_b) * 4u);
-                }
-            },
-            drop_f32_bo,
-            f32_before_evict);
-    }
-    if (!b_bo) {
-        if (!ensure_bo(&g_f32.b[slot], &g_f32.b_bytes[slot], b_bytes)) return false;
-        b_bo = g_f32.b[slot];
-        float* b_dst = static_cast<float*>(b_bo->cpu);
+    auto pack_b = [&](lggpu_bo* bo) {
+        float* b_dst = static_cast<float*>(bo->cpu);
         lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
         if (kmax > kc) {
             std::memset(
@@ -194,6 +183,22 @@ bool launch_fgemm32_tile_async(
                 0,
                 static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad_b) * 4u);
         }
+    };
+    lggpu_bo* b_bo = nullptr;
+    const size_t b_cap = f32_bcache_cap_bytes();
+    if (b_cache_ok && b_cap > 0) {
+        ensure_f32_cache_hooks_locked();
+        b_bo = g_f32.b_cache.get_or_insert(
+            b_root, b_sub_elems, kc, nc, kmax, n_pad_b, ldb, b_trans_nk, b_cap,
+            [](size_t want) -> lggpu_bo* { return lggpu_rt_alloc_gtt(want, false); },
+            [&](lggpu_bo* bo, size_t /*want*/) { pack_b(bo); },
+            drop_f32_bo,
+            f32_before_evict);
+    }
+    if (!b_bo) {
+        if (!ensure_bo(&g_f32.b[slot], &g_f32.b_bytes[slot], b_bytes)) return false;
+        b_bo = g_f32.b[slot];
+        pack_b(b_bo);
     }
 
     const auto t2 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -234,14 +239,169 @@ bool launch_fgemm32_tile_async(
 
     pending[slot] = PendingFGemmTile{true, m, nc, n_pad, n_pad_b, c_dst, ldc, accumulate};
     if (f32_trace) {
-        const auto us = [](auto a, auto b) {
-            return std::chrono::duration<double, std::micro>(b - a).count();
+        const auto us = [](auto t_start, auto t_end) {
+            return std::chrono::duration<double, std::micro>(t_end - t_start).count();
         };
-        std::fprintf(stderr, "fgemm32 tile m=%lld nc=%lld kc=%lld kmax=%lld | wait_wb=%.0f us alloc_bpack=%.0f us apack=%.0f us submit=%.0f us\n",
-                     static_cast<long long>(m), static_cast<long long>(nc),
-                     static_cast<long long>(kc), static_cast<long long>(kmax),
-                     us(t0, t1), us(t1, t2), us(t2, t3), us(t3, std::chrono::steady_clock::now()));
+        std::fprintf(
+            stderr,
+            "fgemm32 tile m=%lld nc=%lld kc=%lld kmax=%lld | "
+            "wait_wb=%.0f us alloc_bpack=%.0f us apack=%.0f us submit=%.0f us\n",
+            static_cast<long long>(m), static_cast<long long>(nc),
+            static_cast<long long>(kc), static_cast<long long>(kmax),
+            us(t0, t1), us(t1, t2), us(t2, t3), us(t3, std::chrono::steady_clock::now()));
     }
+    return true;
+}
+
+bool fgemm32_128x128_shape_ok(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    int64_t* out_nbr,
+    int64_t* out_nbc,
+    int64_t* out_nchunks,
+    int64_t* out_log2nbc) {
+    if (m <= 0 || n <= 0 || k <= 0) return false;
+    const int64_t nbr = lggpu::rt::gemm::fgemm32_128x128_nbr(m);
+    const int64_t nbc = lggpu::rt::gemm::fgemm32_128x128_nbc(n);
+    const int64_t nchunks = lggpu::rt::gemm::fgemm32_128x128_nchunks(k);
+    if (nbr <= 0 || nbc <= 0 || nchunks <= 0) return false;
+    /* The kernel's block map is br = s11 >> log2nbc, bc = s11 & (nbc - 1);
+     * only power-of-two column-block counts are supported.  Cap the grid to
+     * the same 1024-block envelope as the v4 path. */
+    if ((nbc & (nbc - 1)) != 0) return false;
+    if (nbr * nbc > 1024) return false;
+    if (nchunks > 256) return false; // K <= 4096 for the packed A/B buffers
+    int64_t log2nbc = 0;
+    while ((int64_t(1) << log2nbc) < nbc) ++log2nbc;
+    if ((int64_t(1) << log2nbc) != nbc) return false;
+    if (out_nbr) *out_nbr = nbr;
+    if (out_nbc) *out_nbc = nbc;
+    if (out_nchunks) *out_nchunks = nchunks;
+    if (out_log2nbc) *out_log2nbc = log2nbc;
+    return true;
+}
+
+bool run_fgemm32_128x128_core(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const float* a,
+    int64_t lda,
+    const float* b,
+    int64_t ldb,
+    bool b_trans_nk,
+    float* c,
+    int64_t ldc,
+    bool b_cache_ok) {
+    using namespace lggpu::rt::gemm;
+    int64_t nbr = 0, nbc = 0, nchunks = 0, log2nbc = 0;
+    if (!fgemm32_128x128_shape_ok(m, n, k, &nbr, &nbc, &nchunks, &log2nbc)) return false;
+
+    const lggpu_kernel_image* img = lggpu_rt_load_kernel("fgemm32_128x128.lgb");
+    if (!img) return false;
+    const uint32_t ka_bytes = lggpu_rt_kernel_kernarg_bytes(img);
+    if (ka_bytes == 0) return false;
+
+    const int64_t blocks = nbr * nbc;
+    const uint32_t items = static_cast<uint32_t>(blocks * 256);
+    const int64_t c_stride = nbc * 128;
+    const int64_t a_pack_floats = nbr * nchunks * kFgemm32_128x128ChunkFloats;
+    const int64_t b_pack_floats = nbc * nchunks * kFgemm32_128x128ChunkFloats;
+    const size_t a_bytes =
+        static_cast<size_t>(a_pack_floats + kFgemm32_128x128PadFloats) * sizeof(float);
+    const size_t b_bytes =
+        static_cast<size_t>(b_pack_floats + kFgemm32_128x128PadFloats) * sizeof(float);
+    const size_t c_bytes = static_cast<size_t>(nbr * 128) * static_cast<size_t>(nbc * 128) * sizeof(float);
+
+    std::lock_guard<std::mutex> lk(g_f32.mu);
+    lggpu_rt_detail::AsyncRingGuard ring;
+    if (!ring.acquire()) return false;
+
+    if (!ensure_bo(&g_f32.a128, &g_f32.a128_bytes, a_bytes) ||
+        !ensure_bo(&g_f32.c128, &g_f32.c128_bytes, c_bytes)) {
+        return false;
+    }
+    float* a_dst = static_cast<float*>(g_f32.a128->cpu);
+    pack_fgemm32_128x128_a(a, m, k, lda, nbr, nchunks, a_dst);
+    std::memset(a_dst + a_pack_floats, 0,
+                static_cast<size_t>(kFgemm32_128x128PadFloats) * sizeof(float));
+
+    constexpr size_t tail_bytes =
+        static_cast<size_t>(kFgemm32_128x128PadFloats) * sizeof(float);
+    auto pack_b128 = [&](lggpu_bo* bo, size_t data_floats) {
+        float* b_dst = static_cast<float*>(bo->cpu);
+        pack_fgemm32_128x128_b(b, k, n, ldb, b_trans_nk, nbc, nchunks, b_dst);
+        /* The pipeline's last iteration reads two chunks beyond the pack. */
+        std::memset(b_dst + data_floats, 0, tail_bytes);
+    };
+    lggpu_bo* b_bo = nullptr;
+    const size_t b_cap = f32_bcache_cap_bytes();
+    if (b_cache_ok && b_cap > 0) {
+        ensure_f32_cache_hooks_locked();
+        /* Encode the 128x128 pack dimensions in the F32 cache key so its
+         * kmax*n_pad*4 want formula equals nbc*nchunks*8192 (the pack data),
+         * and pass tail_bytes so cache byte accounting includes the 16 KiB
+         * pipeline tail. */
+        b_bo = g_f32.b128_cache.get_or_insert(
+            b,
+            static_cast<size_t>(n) * static_cast<size_t>(k),
+            k,
+            n,
+            nchunks * 16,
+            nbc * 128,
+            ldb,
+            b_trans_nk,
+            b_cap,
+            [](size_t want) -> lggpu_bo* {
+                return lggpu_rt_alloc_gtt(want + tail_bytes, false);
+            },
+            [&](lggpu_bo* bo, size_t want) {
+                pack_b128(bo, want / sizeof(float));
+            },
+            drop_f32_bo,
+            f32_before_evict,
+            tail_bytes);
+    }
+    if (!b_bo) {
+        if (!ensure_bo(&g_f32.b128, &g_f32.b128_bytes, b_bytes)) return false;
+        b_bo = g_f32.b128;
+        pack_b128(b_bo, static_cast<size_t>(b_pack_floats));
+    }
+
+    std::vector<uint8_t> ka(ka_bytes, 0);
+    const uint64_t args[7] = {
+        g_f32.a128->va,
+        b_bo->va,
+        g_f32.c128->va,
+        static_cast<uint64_t>(c_stride),
+        static_cast<uint64_t>(nbc),
+        static_cast<uint64_t>(log2nbc),
+        static_cast<uint64_t>(nchunks)};
+    if (!lggpu_rt_kernel_build_kernarg(
+            img, args, 7u, ka.data(), ka.size(), items, 1u, 256u)) {
+        return false;
+    }
+
+    if (lggpu_rt_env_str("LGGPU_F32_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "fgemm32_128x128 m=%lld n=%lld k=%lld blocks=%lld nbr=%lld nbc=%lld nchunks=%lld\n",
+                     static_cast<long long>(m),
+                     static_cast<long long>(n),
+                     static_cast<long long>(k),
+                     static_cast<long long>(blocks),
+                     static_cast<long long>(nbr),
+                     static_cast<long long>(nbc),
+                     static_cast<long long>(nchunks));
+    }
+
+    lggpu_launch_params lp;
+    lggpu_blas_init_launch_params(
+        &lp, img, 0u, 32768u, ka.data(), static_cast<uint32_t>(ka.size()), items, 256u, true);
+    if (lggpu_rt_launch_run(&lp) != 0) return false;
+
+    const float* c_src = static_cast<const float*>(g_f32.c128->cpu);
+    writeback_fgemm32_128x128(c_src, m, n, c_stride, c, ldc);
     return true;
 }
 
@@ -257,6 +417,14 @@ bool run_fgemm32_core(
     float* c,
     int64_t ldc,
     bool b_cache_ok) {
+    if (m <= 0 || n <= 0 || k <= 0) return false;
+    if (lggpu_rt_env_i64("LGGPU_F32_128X128", 0, 0, 1, 0) != 0) {
+        int64_t nbr = 0, nbc = 0, nchunks = 0, log2nbc = 0;
+        if (fgemm32_128x128_shape_ok(m, n, k, &nbr, &nbc, &nchunks, &log2nbc)) {
+            return run_fgemm32_128x128_core(
+                m, n, k, a, lda, b, ldb, b_trans_nk, c, ldc, b_cache_ok);
+        }
+    }
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t row_blocks64 = m_pad / 64;
     if (row_blocks64 > 1024) return false;
@@ -439,6 +607,123 @@ bool lggpu_gemm_f32_batch(
                 b + b_offsets[i], ldb, b_trans_nk,
                 beta, c_ptr, ldc, false, c_ptr, ldc, nullptr, b_cache_ok)) {
             return false;
+        }
+    }
+    return true;
+}
+
+bool lggpu_conv2d_gpu_f32(
+    float* dst,
+    const float* input,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w,
+    int64_t groups) {
+    if (!dst || !input || !weight) return false;
+    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0) {
+        return false;
+    }
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0 || dil_h <= 0 || dil_w <= 0) {
+        return false;
+    }
+    if (groups <= 0 || (c_in % groups) != 0 || (c_out % groups) != 0) return false;
+    const int64_t eff_kh = (kh - 1) * dil_h + 1;
+    const int64_t eff_kw = (kw - 1) * dil_w + 1;
+    const int64_t h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) return false;
+
+    const int64_t cin_per_g = c_in / groups;
+    const int64_t cout_per_g = c_out / groups;
+    const int64_t k_gemm = cin_per_g * kh * kw;
+    const int64_t spatial = h_out * w_out;
+    const bool is_1x1_direct =
+        (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 && pad_w == 0);
+    // Use GPU im2col + fgemm32 when shape fits the cost envelope; for zero-copy
+    // 1x1 pointwise conv, allow smaller shapes because there is no im2col cost.
+    const bool use_gpu = is_1x1_direct
+        ? (cout_per_g >= 32 && spatial >= 32 && k_gemm >= 32)
+        : lggpu_gemm_f32_preferred(cout_per_g, k_gemm, spatial);
+    if (!use_gpu) {
+        return lggpu_conv2d_f32(
+            dst, input, weight, bias, n, c_in, h_in, w_in, c_out,
+            kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups);
+    }
+
+    thread_local std::vector<float> col_buf;
+    if (!is_1x1_direct) {
+        col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(spatial));
+    }
+    for (int64_t bi = 0; bi < n; ++bi) {
+        for (int64_t g = 0; g < groups; ++g) {
+            const float* col_ptr = nullptr;
+            if (is_1x1_direct) {
+                // Zero-copy fast path for 1x1 stride-1 unpadded pointwise conv.
+                col_ptr = input + (bi * c_in + g * cin_per_g) * spatial;
+            } else {
+                // im2col: [k_gemm, spatial]
+                // Capture col_base on the calling thread: col_buf is thread_local,
+                // so OpenMP worker threads would otherwise see an empty vector.
+                float* const col_base = col_buf.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (cin_per_g >= 8)
+#endif
+                for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
+                    const int64_t ic = g * cin_per_g + ic_l;
+                    const float* in_plane = input + (bi * c_in + ic) * h_in * w_in;
+                    for (int64_t r = 0; r < kh; ++r) {
+                        for (int64_t s = 0; s < kw; ++s) {
+                            float* col_row = col_base +
+                                static_cast<size_t>((ic_l * kh + r) * kw + s) *
+                                    static_cast<size_t>(spatial);
+                            for (int64_t oh = 0; oh < h_out; ++oh) {
+                                const int64_t ih = oh * stride_h - pad_h + r * dil_h;
+                                if (ih < 0 || ih >= h_in) {
+                                    std::memset(
+                                        col_row + oh * w_out, 0,
+                                        static_cast<size_t>(w_out) * sizeof(float));
+                                    continue;
+                                }
+                                const float* in_row = in_plane + ih * w_in;
+                                for (int64_t ow = 0; ow < w_out; ++ow) {
+                                    const int64_t iw = ow * stride_w - pad_w + s * dil_w;
+                                    col_row[oh * w_out + ow] =
+                                        (iw >= 0 && iw < w_in) ? in_row[iw] : 0.0f;
+                                }
+                            }
+                        }
+                    }
+                }
+                col_ptr = col_buf.data();
+            }
+            const float* w_g = weight + g * cout_per_g * k_gemm;
+            float* out_g = dst + (bi * c_out + g * cout_per_g) * spatial;
+            const float* b_g = bias ? (bias + g * cout_per_g) : nullptr;
+            if (!lggpu_gemm_f32_ex(
+                    cout_per_g, spatial, k_gemm, 1.0f,
+                    w_g, k_gemm, false,
+                    col_ptr, spatial, false,
+                    0.0f, nullptr, 0, false,
+                    out_g, spatial, nullptr, true)) {
+                return lggpu_conv2d_f32(
+                    dst, input, weight, bias, n, c_in, h_in, w_in, c_out,
+                    kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups);
+            }
+            if (b_g) {
+                lggpu_bias_add_f32(out_g, b_g, cout_per_g, spatial);
+            }
         }
     }
     return true;

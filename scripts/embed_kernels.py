@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Embed verified LG200 .lgb kernel images into a C translation unit."""
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ DEFAULT_PATTERNS = [
     r"^gemm32_k\d+\.lgb$",
     r"^gemm32_f32_k\d+\.lgb$",
     r"^fgemm32_k\d+(_pad)?\.lgb$",
+    r"^fgemm32_128x128\.lgb$",
 ]
 
 
@@ -100,6 +102,10 @@ def render(images: list[tuple[str, bytes]]) -> str:
     lines.append("};")
     lines.append("")
     lines.extend([
+        "const lggpu_embedded_kernel_entry* lggpu_rt_embedded_table(size_t* out_count);",
+        "const char* lggpu_rt_embedded_fingerprint(void);",
+        "const unsigned char* lggpu_rt_find_embedded_kernel(const char* name, size_t* out_size);",
+        "",
         "const lggpu_embedded_kernel_entry* lggpu_rt_embedded_table(size_t* out_count) {",
         "    if (out_count) *out_count = sizeof(k_lggpu_table) / sizeof(k_lggpu_table[0]);",
         "    return k_lggpu_table;",
