@@ -271,6 +271,132 @@ bool lggpu_gemm_f32_batch(
     int64_t ldc,
     bool b_cache_ok);
 
+/* ---- FP32 Math / NN Primitives (LSX + scalar fallback) ----------------- */
+bool lggpu_add_f32(float* dst, const float* a, const float* b, int64_t n);
+bool lggpu_mul_f32(float* dst, const float* a, const float* b, int64_t n);
+/* BLAS Level-1: y[i] += alpha * x[i]. */
+bool lggpu_axpy_f32(float* y, const float* x, float alpha, int64_t n);
+/* BLAS Level-1: dot product sum_i a[i] * b[i]. */
+bool lggpu_dot_f32(float* out, const float* a, const float* b, int64_t n);
+/* BLAS Level-1: dst[i] = alpha * src[i]. */
+bool lggpu_scale_f32(float* dst, const float* src, float alpha, int64_t n);
+/* Adds bias[r] to every element of row r in dst[rows, cols] in-place. */
+bool lggpu_bias_add_f32(float* dst, const float* bias, int64_t rows, int64_t cols);
+bool lggpu_relu_f32(float* dst, const float* src, int64_t n);
+bool lggpu_sigmoid_f32(float* dst, const float* src, int64_t n);
+bool lggpu_tanh_f32(float* dst, const float* src, int64_t n);
+bool lggpu_silu_f32(float* dst, const float* src, int64_t n);
+bool lggpu_gelu_f32(float* dst, const float* src, int64_t n);
+bool lggpu_swiglu_f32(float* dst, const float* gate, const float* up, int64_t n);
+bool lggpu_softmax_f32(float* dst, const float* src, int64_t rows, int64_t cols);
+bool lggpu_rmsnorm_f32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    int64_t rows,
+    int64_t cols,
+    float eps);
+bool lggpu_layernorm_f32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    const float* bias,
+    int64_t rows,
+    int64_t cols,
+    float eps);
+/* In-place NeoX/half-split RoPE for [n_heads, head_dim] at token position `pos`. */
+bool lggpu_rope_f32(
+    float* x,
+    int64_t pos,
+    int64_t n_heads,
+    int64_t head_dim,
+    int64_t rope_dim,
+    float freq_base);
+/* General NCHW FP32 Conv2d (supports stride, pad, dilation, groups, optional bias). */
+bool lggpu_conv2d_f32(
+    float* dst,
+    const float* input,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w,
+    int64_t groups);
+/* GPU-accelerated NCHW FP32 Conv2d (im2col + lggpu_gemm_f32_ex, with automatic
+ * fallback to lggpu_conv2d_f32 when small or declined). */
+bool lggpu_conv2d_gpu_f32(
+    float* dst,
+    const float* input,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w,
+    int64_t groups);
+/* NCHW FP32 MaxPool2d. */
+bool lggpu_maxpool2d_f32(
+    float* dst,
+    const float* input,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w);
+/* NCHW FP32 AvgPool2d (count_include_pad=false: averages valid elements only). */
+bool lggpu_avgpool2d_f32(
+    float* dst,
+    const float* input,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w);
+/* Inference NCHW FP32 BatchNorm2d:
+ * dst[n,c,h,w] = (input[n,c,h,w] - mean[c]) / sqrt(var[c] + eps) * gamma[c] + beta[c].
+ * gamma and beta are optional (nullable). */
+bool lggpu_batchnorm2d_f32(
+    float* dst,
+    const float* input,
+    const float* mean,
+    const float* var,
+    const float* gamma,
+    const float* beta,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    float eps);
+
 #ifdef __cplusplus
 }
 #endif

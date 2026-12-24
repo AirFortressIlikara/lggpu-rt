@@ -136,6 +136,10 @@ struct kcd_launch_env_cfg {
   unsigned poll_us;
   int64_t spin_us;
   int sm_publish;
+  int aql_pages;
+  const char* aql_pages_dir;
+  uint64_t aql_queue_obj;
+  int aql_queue_fields;
 };
 
 static struct kcd_launch_env_cfg g_env_cfg;
@@ -224,6 +228,16 @@ static const struct kcd_launch_env_cfg* get_launch_env(void) {
       g_env_cfg.spin_us = spin_given ? (int64_t)v : -2;
 
       g_env_cfg.sm_publish = (getenv("LGGPU_SM_PUBLISH") != NULL);
+      s = getenv("LGGPU_KCD_AQL_PAGES");
+      if (s != NULL && s[0] != '\0') {
+        g_env_cfg.aql_pages = 1;
+        g_env_cfg.aql_pages_dir = s;
+      }
+      s = getenv("LGGPU_KCD_AQL_QUEUE_OBJ");
+      if (s != NULL && s[0] != '\0')
+        g_env_cfg.aql_queue_obj = (uint64_t)strtoull(s, NULL, 0);
+      g_env_cfg.aql_queue_fields =
+          (getenv("LGGPU_KCD_AQL_QUEUE_FIELDS") != NULL);
       atomic_store_explicit(&g_env_ready, 1, memory_order_release);
     }
     simple_mtx_unlock(&g_env_mu);
@@ -261,6 +275,102 @@ static unsigned g_karg_slot;
 
 static struct lggpu_kcd_bo g_sm_bo, g_local_bo, g_private_bo;
 static struct lggpu_kcd_bo g_scratch_bo, g_sig_bo, g_sig_bo2, g_sig_ring_bo;
+
+/* AQL launch-bound object graph (journal §170.3, §148, §21.19).  The vendor's
+ * AQL queue object is the 16 KiB page at 0x40003c000; its +0x60 points at the
+ * state page, and the state/blocks/argument objects live at the vendor's low
+ * VAs.  A direct KCD MCS copies the queue-object fields but never maps the
+ * object graph or writes the kernel argument page +0xf8, so the copy engine
+ * has no launch-bound global region.  This env-gated path maps the graph at
+ * the vendor's VAs and fills +0xf8 with the queue object VA. */
+struct lggpu_kcd_aql_page {
+  uint64_t va;
+  uint64_t size;
+  const char* file;
+};
+static const struct lggpu_kcd_aql_page g_aql_page_list[] = {
+  {0x40003c000ull, 0x4000ull, "40003c000.bin"},
+  {0x400048000ull, 0x4000ull, "400048000.bin"},
+  {0x400054000ull, 0x4000ull, "400054000.bin"},
+  {0x400060000ull, 0x4000ull, "400060000.bin"},
+  {0x40006c000ull, 0x4000ull, "40006c000.bin"},
+  {0x400078000ull, 0x4000ull, "400078000.bin"},
+  /* 0x400bffb80 is the KCD AQL event page: CREATE_QUEUE already owns/maps it,
+   * so GTT allocation there fails.  The queue object's +0x60 points at that
+   * KMD-owned page; do not try to replace it. */
+  /* A second copy of the vendor's +0x60 page at a user VA: the KMD's event
+   * page is not writable, so test whether the queue object's +0x60 page
+   * content (cleanroom event page vs vendor global-region state) is the
+   * missing copy contract.  The AQL queue object's +0x60 is repointed here. */
+  {0x400c10000ull, 0x4000ull, "400bffb80.bin"},
+  {0x40260000ull, 0x4000ull, "40260000.bin"},
+  {0x402e0000ull, 0x4000ull, "402e0000.bin"},
+};
+static struct lggpu_kcd_bo
+    g_aql_bo[sizeof(g_aql_page_list) / sizeof(g_aql_page_list[0])];
+
+static int launch_map_aql_pages_locked(void) {
+  const struct kcd_launch_env_cfg* ecfg = get_launch_env();
+  if (!ecfg->aql_pages)
+    return 0;
+  for (unsigned i = 0; i < sizeof(g_aql_page_list) / sizeof(g_aql_page_list[0]);
+       i++) {
+    const struct lggpu_kcd_aql_page* p = &g_aql_page_list[i];
+    if (lggpu_kcd_alloc_gtt(&g_dev, &g_aql_bo[i], p->va, p->size)) {
+      fprintf(
+          stderr,
+          "lggpu: AQL page alloc failed va=0x%llx\n",
+          (unsigned long long)p->va);
+      return -1;
+    }
+    memset(g_aql_bo[i].cpu, 0, p->size);
+    char path[1024];
+    int path_len =
+        snprintf(path, sizeof path, "%s/%s", ecfg->aql_pages_dir, p->file);
+    if (path_len < 0 || (size_t)path_len >= sizeof path) {
+      fprintf(
+          stderr,
+          "lggpu: AQL page path too long: %s/%s\n",
+          ecfg->aql_pages_dir,
+          p->file);
+      return -1;
+    }
+    FILE* f = fopen(path, "rb");
+    if (f) {
+      size_t got = fread(g_aql_bo[i].cpu, 1, p->size, f);
+      fclose(f);
+      if (got != p->size) {
+        fprintf(
+            stderr,
+            "lggpu: AQL page short read %s (%zu/%llu)\n",
+            path,
+            got,
+            (unsigned long long)p->size);
+        return -1;
+      }
+    } else {
+      fprintf(stderr, "lggpu: AQL page missing %s (zeros)\n", path);
+    }
+    fprintf(
+        stderr,
+        "lggpu: AQL page va=0x%llx size=0x%llx file=%s\n",
+        (unsigned long long)p->va,
+        (unsigned long long)p->size,
+        path);
+  }
+  /* Repoint the GEMM AQL queue object's +0x60 (0x400048000) at the user copy
+   * of the vendor page (0x400c10000); the SetZero object's +0x60 was the
+   * earlier test.  The normal target is the KMD-owned event page 0x400bffb80. */
+  for (unsigned i = 0; i < sizeof(g_aql_page_list) / sizeof(g_aql_page_list[0]);
+       i++) {
+    if (g_aql_page_list[i].va == 0x400048000ull) {
+      uint64_t state_va = 0x400c10000ull;
+      memcpy((uint8_t*)g_aql_bo[i].cpu + 0x60, &state_va, sizeof state_va);
+      break;
+    }
+  }
+  return 0;
+}
 
 static void* karg_cpu_slot(unsigned s) {
   s %= LGGPU_KCD_RING_SLOTS;
@@ -833,6 +943,13 @@ static int launch_prime_locked(void) {
   memset(g_karg_bo2.cpu, 0, 8192);
   memset(g_karg_ring_bo.cpu, 0, 65536);
   memset(g_kd_ring_bo.cpu, 0, 65536);
+  /* The AQL queue object graph is mapped before CREATE_QUEUE: DRM/KCD GTT
+   * mappings after the queue exist can evict it (the 250 ms restore-worker
+   * race noted below). */
+  if (launch_map_aql_pages_locked()) {
+    g_failed = 1;
+    return -3;
+  }
   /* DRM BO mapping can evict this process's compute queues. The shipped
    * kernel schedules restore_process_worker after PROCESS_RESTORE_TIME_MS
    * (100 ms). A queue created before that worker runs gets an inactive
@@ -1010,6 +1127,13 @@ static int launch_run_locked(
         s->ki_zext,
         s->ki_zext_count * sizeof(uint32_t));
   }
+  /* AQL queue-object link: vendor's kernel argument page +0xf8 points at the
+   * 16 KiB AQL queue object (journal §148/§170.3).  Direct MCS carries the
+   * queue-object field values but never this pointer/link. */
+  if (ecfg->aql_queue_obj) {
+    uint64_t q = ecfg->aql_queue_obj;
+    memcpy(karg_cpu + 0xf8, &q, sizeof q);
+  }
   /* Hash the actual GPU-readable copy, not the earlier host input pointer.
    * Native v4 code reads this record, so a code hash alone cannot identify
    * its arguments. Keep this witness adjacent to the launch it describes. */
@@ -1107,6 +1231,37 @@ static int launch_run_locked(
     if (ecfg->has_desc_flags)
       di.desc_flags = ecfg->desc_flags_val;
     di.agent90 = AGENT_90;
+    /* Use the real GEMM AQL queue object's agent-owned fields instead of the
+     * SetZero constants (journal §21.22): object at 0x400048000, +0x68/+0x6c
+     * cfg, +0x70..+0x7c scratch|bit63/size/flags, +0x80 plain, +0x90 agent90. */
+    if (ecfg->aql_queue_fields) {
+      int applied = 0;
+      for (unsigned i = 0;
+           i < sizeof(g_aql_page_list) / sizeof(g_aql_page_list[0]);
+           i++) {
+        if (g_aql_page_list[i].va == 0x400048000ull) {
+          const uint8_t* page = (const uint8_t*)g_aql_bo[i].cpu;
+          if (!page)
+            break;
+          uint32_t v32;
+          memcpy(&di.cfg_agent[0], page + 0x68, 4);
+          memcpy(&di.cfg_agent[1], page + 0x6c, 4);
+          memcpy(&di.scratch_va, page + 0x80, 8);
+          memcpy(&v32, page + 0x78, 4);
+          di.scratch_size = v32;
+          memcpy(&v32, page + 0x7c, 4);
+          di.scratch_flags = v32;
+          memcpy(&di.agent90, page + 0x90, 4);
+          applied = 1;
+          break;
+        }
+      }
+      if (!applied) {
+        fprintf(
+            stderr,
+            "lggpu: LGGPU_KCD_AQL_QUEUE_FIELDS set but 0x400048000 page is not mapped\n");
+      }
+    }
     di.sgpr = s->sgpr;
     di.vgpr = s->vgpr;
     di.private_size = s->priv;

@@ -614,11 +614,19 @@ static int test_gemv_q4k(void) {
                 const uint8_t* q = blk->qs;
                 int is = 0;
                 for (int j = 0; j < 256; j += 64) {
-                    uint8_t sc0 = (is < 4) ? (blk->scales[is] & 63) : ((blk->scales[is + 4] & 0xF) | ((blk->scales[is - 4] >> 6) << 4));
-                    uint8_t m0  = (is < 4) ? (blk->scales[is + 4] & 63) : ((blk->scales[is + 4] >> 4) | ((blk->scales[is] >> 6) << 4));
+                    uint8_t sc0 = (is < 4)
+                        ? (blk->scales[is] & 63)
+                        : ((blk->scales[is + 4] & 0xF) | ((blk->scales[is - 4] >> 6) << 4));
+                    uint8_t m0 = (is < 4)
+                        ? (blk->scales[is + 4] & 63)
+                        : ((blk->scales[is + 4] >> 4) | ((blk->scales[is] >> 6) << 4));
                     int is1 = is + 1;
-                    uint8_t sc1 = (is1 < 4) ? (blk->scales[is1] & 63) : ((blk->scales[is1 + 4] & 0xF) | ((blk->scales[is1 - 4] >> 6) << 4));
-                    uint8_t m1  = (is1 < 4) ? (blk->scales[is1 + 4] & 63) : ((blk->scales[is1 + 4] >> 4) | ((blk->scales[is1] >> 6) << 4));
+                    uint8_t sc1 = (is1 < 4)
+                        ? (blk->scales[is1] & 63)
+                        : ((blk->scales[is1 + 4] & 0xF) | ((blk->scales[is1 - 4] >> 6) << 4));
+                    uint8_t m1 = (is1 < 4)
+                        ? (blk->scales[is1 + 4] & 63)
+                        : ((blk->scales[is1 + 4] >> 4) | ((blk->scales[is1] >> 6) << 4));
                     for (int l = 0; l < 32; ++l) {
                         acc += (d * sc0 * (q[l] & 0xF) - dm * m0) * x[sb * 256 + j + l];
                         acc += (d * sc1 * (q[l] >> 4)  - dm * m1) * x[sb * 256 + j + 32 + l];
@@ -1040,11 +1048,19 @@ static int test_gemv_q4k_multi_batch(void) {
                     const uint8_t* q = blk->qs;
                     int is = 0;
                     for (int j = 0; j < 256; j += 64) {
-                        uint8_t sc0 = (is < 4) ? (blk->scales[is] & 63) : ((blk->scales[is + 4] & 0xF) | ((blk->scales[is - 4] >> 6) << 4));
-                        uint8_t m0  = (is < 4) ? (blk->scales[is + 4] & 63) : ((blk->scales[is + 4] >> 4) | ((blk->scales[is] >> 6) << 4));
+                        uint8_t sc0 = (is < 4)
+                            ? (blk->scales[is] & 63)
+                            : ((blk->scales[is + 4] & 0xF) | ((blk->scales[is - 4] >> 6) << 4));
+                        uint8_t m0 = (is < 4)
+                            ? (blk->scales[is + 4] & 63)
+                            : ((blk->scales[is + 4] >> 4) | ((blk->scales[is] >> 6) << 4));
                         int is1 = is + 1;
-                        uint8_t sc1 = (is1 < 4) ? (blk->scales[is1] & 63) : ((blk->scales[is1 + 4] & 0xF) | ((blk->scales[is1 - 4] >> 6) << 4));
-                        uint8_t m1  = (is1 < 4) ? (blk->scales[is1 + 4] & 63) : ((blk->scales[is1 + 4] >> 4) | ((blk->scales[is1] >> 6) << 4));
+                        uint8_t sc1 = (is1 < 4)
+                            ? (blk->scales[is1] & 63)
+                            : ((blk->scales[is1 + 4] & 0xF) | ((blk->scales[is1 - 4] >> 6) << 4));
+                        uint8_t m1 = (is1 < 4)
+                            ? (blk->scales[is1 + 4] & 63)
+                            : ((blk->scales[is1 + 4] >> 4) | ((blk->scales[is1] >> 6) << 4));
                         for (int l = 0; l < 32; ++l) {
                             acc += (d * sc0 * (q[l] & 0xF) - dm * m0) * xm[sb * 256 + j + l];
                             acc += (d * sc1 * (q[l] >> 4)  - dm * m1) * xm[sb * 256 + j + 32 + l];
@@ -1166,6 +1182,127 @@ static int test_launch_lock_recursion(void) {
     return 0;
 }
 
+static int test_conv2d_gpu_f32(void) {
+    const int64_t N = 1, C_in = 16, H = 16, W = 16, C_out = 64, KH = 3, KW = 3;
+    const size_t in_n = (size_t)(N * C_in * H * W);
+    const size_t w_n = (size_t)(C_out * C_in * KH * KW);
+    const size_t out_n = (size_t)(N * C_out * H * W);
+    float* in = (float*)malloc(in_n * sizeof(float));
+    float* w = (float*)malloc(w_n * sizeof(float));
+    float* bias = (float*)malloc((size_t)C_out * sizeof(float));
+    float* ref = (float*)malloc(out_n * sizeof(float));
+    float* got = (float*)malloc(out_n * sizeof(float));
+    if (!in || !w || !bias || !ref || !got) {
+        free(in); free(w); free(bias); free(ref); free(got);
+        return 1;
+    }
+    for (size_t i = 0; i < in_n; ++i) in[i] = (float)((int)(i % 19) - 9) * 0.05f;
+    for (size_t i = 0; i < w_n; ++i) w[i] = (float)((int)(i % 13) - 6) * 0.04f;
+    for (int64_t i = 0; i < C_out; ++i) bias[i] = (float)(i - 32) * 0.01f;
+
+    int rc = 0;
+    struct timespec ts0, ts1, ts2;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    const bool ok_cpu = lggpu_conv2d_f32(
+        ref, in, w, bias, N, C_in, H, W, C_out, KH, KW, 1, 1, 1, 1, 1, 1, 1);
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    const bool ok_gpu = lggpu_conv2d_gpu_f32(
+        got, in, w, bias, N, C_in, H, W, C_out, KH, KW, 1, 1, 1, 1, 1, 1, 1);
+    clock_gettime(CLOCK_MONOTONIC, &ts2);
+    if (!ok_cpu || !ok_gpu) {
+        fprintf(stderr, "FAIL conv2d_gpu_f32 returned false\n");
+        rc = 1;
+    } else {
+        double cpu_ms = (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
+        double gpu_ms = (ts2.tv_sec - ts1.tv_sec) * 1e3 + (ts2.tv_nsec - ts1.tv_nsec) * 1e-6;
+        double cos = cosine_f32(ref, got, out_n);
+        float maxabs = 0.0f;
+        for (size_t i = 0; i < out_n; ++i) {
+            float d = fabsf(ref[i] - got[i]);
+            if (d > maxabs) maxabs = d;
+        }
+        printf(
+            "conv2d_gpu_f32 1x16x16x16->64: cos=%.7f maxabs=%g (cpu=%.2f ms gpu=%.2f ms)\n",
+            cos, maxabs, cpu_ms, gpu_ms);
+        if (!(cos > 0.999999 && maxabs < 1e-4f)) rc = 1;
+    }
+
+    // 1x1 pointwise zero-copy fast path (1x64x16x16 -> 64, 1x1, stride=1, pad=0)
+    const int64_t P_CIN = 64, P_COUT = 64;
+    const size_t pin_n = (size_t)(N * P_CIN * H * W);
+    const size_t pw_n = (size_t)(P_COUT * P_CIN);
+    const size_t pout_n = (size_t)(N * P_COUT * H * W);
+    float* pin = (float*)malloc(pin_n * sizeof(float));
+    float* pw = (float*)malloc(pw_n * sizeof(float));
+    float* pref = (float*)malloc(pout_n * sizeof(float));
+    float* pgot = (float*)malloc(pout_n * sizeof(float));
+    if (!pin || !pw || !pref || !pgot) {
+        free(pin); free(pw); free(pref); free(pgot);
+        rc = 1;
+    } else {
+        for (size_t i = 0; i < pin_n; ++i) pin[i] = (float)((int)(i % 17) - 8) * 0.05f;
+        for (size_t i = 0; i < pw_n; ++i) pw[i] = (float)((int)(i % 11) - 5) * 0.04f;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        const bool p_cpu = lggpu_conv2d_f32(
+            pref, pin, pw, bias, N, P_CIN, H, W, P_COUT, 1, 1, 1, 1, 0, 0, 1, 1, 1);
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        const bool p_gpu = lggpu_conv2d_gpu_f32(
+            pgot, pin, pw, bias, N, P_CIN, H, W, P_COUT, 1, 1, 1, 1, 0, 0, 1, 1, 1);
+        clock_gettime(CLOCK_MONOTONIC, &ts2);
+        if (!p_cpu || !p_gpu) {
+            fprintf(stderr, "FAIL conv2d_gpu_f32 1x1 returned false\n");
+            rc = 1;
+        } else {
+            double pcpu_ms = (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) * 1e-6;
+            double pgpu_ms = (ts2.tv_sec - ts1.tv_sec) * 1e3 + (ts2.tv_nsec - ts1.tv_nsec) * 1e-6;
+            double pcos = cosine_f32(pref, pgot, pout_n);
+            float pmax = 0.0f;
+            for (size_t i = 0; i < pout_n; ++i) {
+                float d = fabsf(pref[i] - pgot[i]);
+                if (d > pmax) pmax = d;
+            }
+            printf(
+                "conv2d_gpu_f32 1x64x16x16->64 (1x1): cos=%.7f maxabs=%g (cpu=%.2f ms gpu=%.2f ms)\n",
+                pcos, pmax, pcpu_ms, pgpu_ms);
+            if (!(pcos > 0.999999 && pmax < 1e-4f)) rc = 1;
+        }
+        lggpu_blas_invalidate_range(pw, 1);
+        free(pin); free(pw); free(pref); free(pgot);
+    }
+
+    // Depthwise grouped conv (groups=16: 1x16x16x16 -> 16, 3x3, pad=1)
+    const size_t dw_w_n = (size_t)(C_in * KH * KW);
+    const size_t dw_out_n = (size_t)(N * C_in * H * W);
+    float* dw_w = (float*)malloc(dw_w_n * sizeof(float));
+    float* dw_ref = (float*)malloc(dw_out_n * sizeof(float));
+    float* dw_got = (float*)malloc(dw_out_n * sizeof(float));
+    if (!dw_w || !dw_ref || !dw_got) {
+        free(dw_w); free(dw_ref); free(dw_got);
+        rc = 1;
+    } else {
+        for (size_t i = 0; i < dw_w_n; ++i) dw_w[i] = (float)((int)(i % 9) - 4) * 0.05f;
+        if (!lggpu_conv2d_f32(dw_ref, in, dw_w, bias, N, C_in, H, W, C_in, KH, KW, 1, 1, 1, 1, 1, 1, C_in) ||
+            !lggpu_conv2d_gpu_f32(dw_got, in, dw_w, bias, N, C_in, H, W, C_in, KH, KW, 1, 1, 1, 1, 1, 1, C_in)) {
+            fprintf(stderr, "FAIL conv2d_gpu_f32 depthwise returned false\n");
+            rc = 1;
+        } else {
+            double dcos = cosine_f32(dw_ref, dw_got, dw_out_n);
+            float dmax = 0.0f;
+            for (size_t i = 0; i < dw_out_n; ++i) {
+                float d = fabsf(dw_ref[i] - dw_got[i]);
+                if (d > dmax) dmax = d;
+            }
+            printf("conv2d_gpu_f32 depthwise g=16: cos=%.7f maxabs=%g\n", dcos, dmax);
+            if (!(dcos > 0.999999 && dmax < 1e-4f)) rc = 1;
+        }
+        lggpu_blas_invalidate_range(dw_w, 1);
+        free(dw_w); free(dw_ref); free(dw_got);
+    }
+    lggpu_blas_invalidate_range(w, 1);
+    free(in); free(w); free(bias); free(ref); free(got);
+    return rc;
+}
+
 int main(void) {
     int rc = test_runtime_init_threading();
     if (lggpu_rt_init() != 0) {
@@ -1203,6 +1340,7 @@ int main(void) {
     rc |= test_gemm_w8a8_outlier();
     rc |= test_gemm_w4a8_k3584();
     rc |= test_gemm_w8a8_dequant();
+    rc |= test_conv2d_gpu_f32();
     printf("OVERALL: %s\n", rc == 0 ? "PASS" : "FAIL");
     return rc;
 }

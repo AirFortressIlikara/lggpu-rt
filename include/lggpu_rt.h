@@ -155,6 +155,56 @@ int lggpu_rt_wait(void);
 int lggpu_rt_wait_slot(unsigned slot);
 bool lggpu_rt_bo_in_flight(const lggpu_bo* bo);
 
+/* ---- Out-of-process OpenCL -> .lgb JIT (content-addressed cache) ------- */
+bool lggpu_rt_jit_available(void);
+uint64_t lggpu_rt_jit_cache_key(
+    const char* source,
+    const char* kernel_name,
+    const char* options,
+    uint32_t abi_version);
+/* Compiles OpenCL `source` out-of-process using LGGPU_JIT_COMPILER (a path to
+ * compile_opencl.py or a compatible stdin->stdout .lgb compiler), caching the
+ * validated .lgb under `cache_dir` (NULL = $HOME/.cache/lggpu-rt/jit). */
+bool lggpu_rt_jit_compile_opencl(
+    const char* source,
+    const char* kernel_name,
+    const char* options,
+    uint32_t abi_version,
+    const char* cache_dir,
+    char* out_lgb_path,
+    size_t out_lgb_path_cap,
+    size_t* out_lgb_size,
+    char* err_buf,
+    size_t err_cap);
+/* Convenience wrapper: compiles OpenCL (or hits disk cache) and loads the
+ * resulting .lgb into the process kernel registry via lggpu_rt_load_kernel(). */
+const lggpu_kernel_image* lggpu_rt_jit_load_opencl(
+    const char* source,
+    const char* kernel_name,
+    const char* options,
+    uint32_t abi_version,
+    const char* cache_dir,
+    char* err_buf,
+    size_t err_cap);
+/* Convenience 1D launcher for pointer-argument kernels (e.g. JIT OpenCL). */
+int lggpu_rt_launch_ptrs_1d(
+    const lggpu_kernel_image* img,
+    const uint64_t* ptrs,
+    uint32_t n_ptrs,
+    uint64_t items,
+    uint32_t wg,
+    unsigned slot);
+/* Convenience 1D launcher for mixed pointer (8 B) + scalar (4 B) arguments. */
+int lggpu_rt_launch_typed_1d(
+    const lggpu_kernel_image* img,
+    const uint64_t* ptrs,
+    uint32_t n_ptrs,
+    const uint32_t* scalars,
+    uint32_t n_scalars,
+    uint64_t items,
+    uint32_t wg,
+    unsigned slot);
+
 /* ---- Geometry Record Helper --------------------------------------------- */
 static inline void lggpu_rt_write_record(
     uint8_t* base,

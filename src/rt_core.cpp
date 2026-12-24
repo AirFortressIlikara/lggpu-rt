@@ -298,3 +298,84 @@ uint64_t lggpu_rt_slot_karg_va(unsigned slot) {
     if (!tr->karg_va_slot) return 0ull;
     return tr->karg_va_slot(slot);
 }
+
+static int launch_1d_with_kernarg(
+    const lggpu_kernel_image* img,
+    const std::vector<uint8_t>& ka,
+    uint64_t items,
+    uint32_t wg,
+    unsigned slot) {
+    lggpu_launch_params lp{};
+    lp.prog_va = lggpu_rt_kernel_prog_va(img, slot);
+    if (lp.prog_va == 0u) return -EINVAL;
+    lp.sgpr = lggpu_rt_kernel_sgpr(img);
+    lp.vgpr = lggpu_rt_kernel_vgpr(img);
+    lp.grid[0] = static_cast<uint32_t>(items);
+    lp.grid[1] = 1u;
+    lp.grid[2] = 1u;
+    lp.wg[0] = wg;
+    lp.wg[1] = 1u;
+    lp.wg[2] = 1u;
+    lp.kernarg = ka.data();
+    lp.kernarg_size = static_cast<uint32_t>(ka.size());
+    return lggpu_rt_launch_run(&lp);
+}
+
+int lggpu_rt_launch_ptrs_1d(
+    const lggpu_kernel_image* img,
+    const uint64_t* ptrs,
+    uint32_t n_ptrs,
+    uint64_t items,
+    uint32_t wg,
+    unsigned slot) {
+    if (!rt_ready() || !img || wg == 0u || items == 0u || (items % wg) != 0u) return -EINVAL;
+    if (n_ptrs > 0u && !ptrs) return -EINVAL;
+    const uint32_t groups = static_cast<uint32_t>(items / wg);
+    const uint32_t ka_bytes = lggpu_rt_kernel_kernarg_bytes(img);
+    std::vector<uint8_t> ka(ka_bytes + 64u, 0);
+    if (!lggpu_rt_kernel_build_kernarg(img, ptrs, n_ptrs, ka.data(), ka.size(), items, groups, wg)) {
+        return -EINVAL;
+    }
+    return launch_1d_with_kernarg(img, ka, items, wg, slot);
+}
+
+int lggpu_rt_launch_typed_1d(
+    const lggpu_kernel_image* img,
+    const uint64_t* ptrs,
+    uint32_t n_ptrs,
+    const uint32_t* scalars,
+    uint32_t n_scalars,
+    uint64_t items,
+    uint32_t wg,
+    unsigned slot) {
+    if (!rt_ready() || !img || wg == 0u || items == 0u || (items % wg) != 0u) return -EINVAL;
+    if ((n_ptrs > 0u && !ptrs) || (n_scalars > 0u && !scalars)) return -EINVAL;
+    const uint32_t arg_count = lggpu_rt_kernel_arg_count(img);
+    if (arg_count != n_ptrs + n_scalars) return -EINVAL;
+    const uint32_t ka_bytes = lggpu_rt_kernel_kernarg_bytes(img);
+    std::vector<uint8_t> ka(ka_bytes + 64u, 0);
+    uint32_t pi = 0u;
+    uint32_t si = 0u;
+    uint32_t args_end = 0u;
+    for (uint32_t i = 0; i < arg_count; ++i) {
+        lggpu_kernel_arg_desc desc{};
+        if (!lggpu_rt_kernel_arg(img, i, &desc)) return -EINVAL;
+        if (desc.size == 0u || desc.size > 8u ||
+            static_cast<size_t>(desc.off) + desc.size > ka.size()) {
+            return -EINVAL;
+        }
+        if (desc.kind == 1u) {
+            if (pi >= n_ptrs || desc.size != 8u) return -EINVAL;
+            std::memcpy(ka.data() + desc.off, &ptrs[pi++], 8u);
+        } else {
+            if (si >= n_scalars || desc.size != 4u) return -EINVAL;
+            std::memcpy(ka.data() + desc.off, &scalars[si++], 4u);
+        }
+        if (desc.off + desc.size > args_end) args_end = desc.off + desc.size;
+    }
+    const uint32_t rec_off = (args_end + 7u) & ~7u;
+    if (static_cast<size_t>(rec_off) + 28u > ka.size()) return -EINVAL;
+    const uint32_t groups = static_cast<uint32_t>(items / wg);
+    lggpu_rt_write_record(ka.data(), rec_off, items, groups, wg);
+    return launch_1d_with_kernarg(img, ka, items, wg, slot);
+}

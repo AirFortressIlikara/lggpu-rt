@@ -15,7 +15,15 @@ Clean-room runtime for the LG200 (2K3000) compute stack. It provides:
 - cache invalidation broadcast protocol (`include/lggpu_rt_cache.h`),
 - output-BO allocator (`include/lggpu_rt_outbo.h`),
 - host LSX quantize, pack and dequantize primitives (`include/lggpu_rt_pack.h`),
-- LSX BLAS operators (`include/lggpu_blas.h`, `src/op_*.cpp`).
+- LSX BLAS and math/NN operators (`include/lggpu_blas.h`, `src/op_*.cpp`):
+  GEMV (`i8`, `i4`, `q4k`, `q6k`), GEMM (`w8a8`, `w4a8`, `f32`, `f32_ex`, `f32_batch`),
+  FP32 BLAS-L1 / NN primitives (`add`, `mul`, `axpy`, `dot`, `scale`, `bias_add`,
+  `relu`, `sigmoid`, `tanh`, `silu`, `gelu`, `swiglu`, `softmax`, `rmsnorm`,
+  `layernorm`, `rope`, `maxpool2d`, `avgpool2d`, `batchnorm2d`, `conv2d`), and
+  GPU-accelerated `lggpu_conv2d_gpu_f32` (OpenMP `im2col` + zero-copy `1x1` fast path),
+- out-of-process OpenCL -> `.lgb` JIT with content-addressed disk cache
+  (`src/rt_jit.cpp`, auto-detects `$HOME/lggpu-llvm-runtime/bin/compile-opencl` or
+  `LGGPU_JIT_COMPILER`) and 1D launch helpers (`lggpu_rt_launch_{ptrs,typed}_1d`).
 
 The project is MIT licensed (see `LICENSE`).
 
@@ -87,6 +95,9 @@ Device-less tests (no GPU/KCD required):
 ./build-loongarch64/lggpu_host_test
 ./build-loongarch64/lggpu_cache_test
 ./build-loongarch64/lggpu_outbo_pool_test
+./build-loongarch64/lggpu_blas_internal_test
+./build-loongarch64/lggpu_pack_test
+./build-loongarch64/lggpu_math_jit_test
 ```
 
 They can also be built with a host compiler for local runs:
@@ -125,6 +136,7 @@ The device test:
 ./build-loongarch64/lggpu_rt_test
 ./build-loongarch64/lggpu_sync_board_test
 ./build-loongarch64/lggpu_outbo_board_test
+./build-loongarch64/lggpu_jit_board_test
 ```
 
 requires the KCD device and should be run only when the board is healthy and inside the

@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.18)
 project(lggpu_rt LANGUAGES C CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose build type" FORCE)
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +65,7 @@ set(LGGPU_RT_SOURCES
     src/rt_pool.cpp
     src/rt_outbo.cpp
     src/rt_outbo_default.cpp
+    src/rt_jit.cpp
     "${GENERATED_KERNEL_C}"
 )
 
@@ -71,6 +76,7 @@ set(LGGPU_BLAS_SOURCES
     src/op_gemv_q6k.cpp
     src/op_gemm_i8.cpp
     src/op_gemm_f32.cpp
+    src/op_math_f32.cpp
 )
 
 add_library(lggpu_pack STATIC
@@ -116,6 +122,7 @@ target_include_directories(lggpu_blas
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(lggpu_blas PUBLIC lggpu_rt PRIVATE lggpu_pack)
+target_compile_options(lggpu_blas PRIVATE -O3 -fno-math-errno)
 if(OpenMP_CXX_FOUND)
     target_link_libraries(lggpu_blas PRIVATE OpenMP::OpenMP_CXX)
 endif()
@@ -141,6 +148,7 @@ if(LGGPU_RT_BUILD_SHARED)
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(lggpu_blas_shared PUBLIC lggpu_rt_shared PRIVATE lggpu_pack)
+    target_compile_options(lggpu_blas_shared PRIVATE -O3 -fno-math-errno)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(lggpu_blas_shared PRIVATE OpenMP::OpenMP_CXX)
     endif()
@@ -156,7 +164,12 @@ if(LGGPU_RT_BUILD_TESTS)
     target_include_directories(lggpu_pool_test PRIVATE include src)
     target_link_libraries(lggpu_pool_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
-    add_executable(lggpu_kernel_test tests/kernel_registry_test.cpp src/kernel_registry.cpp src/rt_host.cpp src/rt_image.cpp)
+    add_executable(lggpu_kernel_test
+        tests/kernel_registry_test.cpp
+        src/kernel_registry.cpp
+        src/rt_jit.cpp
+        src/rt_host.cpp
+        src/rt_image.cpp)
     target_include_directories(lggpu_kernel_test PRIVATE include src)
     target_link_libraries(lggpu_kernel_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
 
@@ -200,6 +213,14 @@ if(LGGPU_RT_BUILD_TESTS)
     target_compile_options(lggpu_pack_test PRIVATE -O3 -fno-math-errno)
     target_link_libraries(lggpu_pack_test PRIVATE lggpu_pack Threads::Threads m)
 
+    add_executable(lggpu_math_jit_test
+        tests/math_jit_test.cpp
+        src/op_math_f32.cpp
+        src/rt_jit.cpp
+        src/rt_host.cpp)
+    target_include_directories(lggpu_math_jit_test PRIVATE include src)
+    target_link_libraries(lggpu_math_jit_test PRIVATE Threads::Threads m ${CMAKE_DL_LIBS})
+
     add_executable(lggpu_sync_board_test tests/sync_board_test.cpp)
     target_include_directories(lggpu_sync_board_test PRIVATE include)
     # rt_core's free hook calls lggpu_blas_invalidate_range and blas calls back
@@ -214,6 +235,12 @@ if(LGGPU_RT_BUILD_TESTS)
         -Wl,--start-group lggpu_blas lggpu_rt -Wl,--end-group
         Threads::Threads m)
 
+    add_executable(lggpu_jit_board_test tests/jit_board_probe.cpp)
+    target_include_directories(lggpu_jit_board_test PRIVATE include)
+    target_link_libraries(lggpu_jit_board_test PRIVATE
+        -Wl,--start-group lggpu_blas lggpu_rt -Wl,--end-group
+        Threads::Threads m)
+
     foreach(_host_test
         lggpu_pool_test
         lggpu_kernel_test
@@ -225,7 +252,8 @@ if(LGGPU_RT_BUILD_TESTS)
         lggpu_cache_test
         lggpu_outbo_pool_test
         lggpu_blas_internal_test
-        lggpu_pack_test)
+        lggpu_pack_test
+        lggpu_math_jit_test)
         add_test(NAME ${_host_test} COMMAND ${_host_test})
         set_tests_properties(${_host_test} PROPERTIES LABELS "host")
     endforeach()
@@ -233,7 +261,8 @@ if(LGGPU_RT_BUILD_TESTS)
     foreach(_board_test
         lggpu_rt_test
         lggpu_sync_board_test
-        lggpu_outbo_board_test)
+        lggpu_outbo_board_test
+        lggpu_jit_board_test)
         add_test(NAME ${_board_test} COMMAND ${_board_test})
         set_tests_properties(${_board_test} PROPERTIES LABELS "board")
     endforeach()
