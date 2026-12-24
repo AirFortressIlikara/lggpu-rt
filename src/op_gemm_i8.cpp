@@ -597,7 +597,8 @@ bool gemm_w8a8_impl(
                         clamp_max = av;
                     }
                 }
-                if (row_spikes <= kMaxRowSpikes && repairs.size() + static_cast<size_t>(row_spikes) <= kMaxTotalSpikes) {
+                if (row_spikes <= kMaxRowSpikes &&
+                    repairs.size() + static_cast<size_t>(row_spikes) <= kMaxTotalSpikes) {
                     const float new_amax = (clamp_max > 1e-8f) ? clamp_max : 1e-8f;
                     const float sc = lggpu_quant_row_f32_i8_clamped(xr, q_a.data() + r * k, k, new_amax);
                     a_scale[r] = sc;

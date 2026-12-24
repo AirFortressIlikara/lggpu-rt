@@ -87,7 +87,9 @@ int main(void) {
         size_t got = 0;
         CHECK(lggpu_rt_host_read_file_into(tmp_path, buf, sizeof(buf), sizeof(payload), &got), "read_file_into");
         CHECK(got == sizeof(payload) && std::memcmp(buf, payload, sizeof(payload)) == 0, "read_file_into contents");
-        CHECK(!lggpu_rt_host_read_file_into(tmp_path, buf, sizeof(buf), sizeof(payload) - 1, &got), "max_bytes enforced");
+        CHECK(
+            !lggpu_rt_host_read_file_into(tmp_path, buf, sizeof(buf), sizeof(payload) - 1, &got),
+            "max_bytes enforced");
         CHECK(!lggpu_rt_host_read_file_into(tmp_path, buf, sizeof(payload) - 1, 0, &got), "dst_cap enforced");
         std::remove(tmp_path);
     }

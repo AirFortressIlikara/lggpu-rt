@@ -134,15 +134,30 @@ int main(void) {
 
     unsetenv("LGGPU_TEST_PACK_PRI");
     unsetenv("LGGPU_TEST_PACK_SEC");
-    CHECK(lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) == (512ull << 20), "pack cap unset default");
+    CHECK(
+        lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) ==
+            (512ull << 20),
+        "pack cap unset default");
     setenv("LGGPU_TEST_PACK_SEC", "64", 1);
-    CHECK(lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) == (64ull << 20), "pack cap fallback");
+    CHECK(
+        lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) ==
+            (64ull << 20),
+        "pack cap fallback");
     setenv("LGGPU_TEST_PACK_PRI", "", 1);
-    CHECK(lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) == (64ull << 20), "pack cap empty primary uses fallback");
+    CHECK(
+        lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) ==
+            (64ull << 20),
+        "pack cap empty primary uses fallback");
     setenv("LGGPU_TEST_PACK_PRI", "128", 1);
-    CHECK(lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) == (128ull << 20), "pack cap primary beats fallback");
+    CHECK(
+        lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) ==
+            (128ull << 20),
+        "pack cap primary beats fallback");
     setenv("LGGPU_TEST_PACK_PRI", "4", 1);
-    CHECK(lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) == (512ull << 20), "pack cap below min uses default");
+    CHECK(
+        lggpu_blas_env_pack_cap_bytes("LGGPU_TEST_PACK_PRI", "LGGPU_TEST_PACK_SEC", 16384, 512ull << 20) ==
+            (512ull << 20),
+        "pack cap below min uses default");
     unsetenv("LGGPU_TEST_PACK_PRI");
     unsetenv("LGGPU_TEST_PACK_SEC");
 
@@ -408,7 +423,8 @@ int main(void) {
 
         std::vector<int> finished;
         std::vector<unsigned> used_slots;
-        const bool ok_batch = lggpu::rt::gemv::run_gemv_batch_slots<4, lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>>(
+        const bool ok_batch =
+            lggpu::rt::gemv::run_gemv_batch_slots<4, lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>>(
             5, 2u,
             [](int64_t, unsigned) {},
             [&](int64_t, unsigned s, bool use_ring, lggpu::rt::sync::AsyncRingGuardT<FakeRingOps, 4>* r) {
@@ -510,7 +526,7 @@ int main(void) {
             true, true,
             [](size_t) { return size_t(1024); },
             [&](size_t) { return next_bo++; },
-            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [](int, float* out_wsc) { out_wsc[0] = 0.5f; },
             [&](auto&) { ++dropped_bos; },
             [&]() {});
         const auto* q_second = q4_cache.get_or_insert(
@@ -518,7 +534,7 @@ int main(void) {
             true, true,
             [](size_t) { return size_t(1024); },
             [&](size_t) { return next_bo++; },
-            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [](int, float* out_wsc) { out_wsc[0] = 0.5f; },
             [&](auto&) { ++dropped_bos; },
             [&]() {});
         const auto* q_third = q4_cache.get_or_insert(
@@ -526,7 +542,7 @@ int main(void) {
             true, true,
             [](size_t) { return size_t(1024); },
             [&](size_t) { return next_bo++; },
-            [](int, float* wsc) { wsc[0] = 0.5f; },
+            [](int, float* out_wsc) { out_wsc[0] = 0.5f; },
             [&](auto&) { ++dropped_bos; },
             [&]() {});
         CHECK(q_first == nullptr && q_second != nullptr && q_third == q_second &&

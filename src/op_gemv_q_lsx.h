@@ -45,7 +45,8 @@ inline q8k_scale_t q8k_absmax_inv(const float* __restrict__ xp, float* out_dx) {
         vmax0 = reinterpret_cast<lsx_v4f>(__lsx_vfmax_s(reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(v0)));
         vmax1 = reinterpret_cast<lsx_v4f>(__lsx_vfmax_s(reinterpret_cast<__m128>(vmax1), reinterpret_cast<__m128>(v1)));
     }
-    lsx_v4f vm = reinterpret_cast<lsx_v4f>(__lsx_vfmax_s(reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(vmax1)));
+    lsx_v4f vm = reinterpret_cast<lsx_v4f>(
+        __lsx_vfmax_s(reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(vmax1)));
     const float amax = std::max(std::max(vm[0], vm[1]), std::max(vm[2], vm[3]));
     const float dx = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
     const float inv = 1.0f / dx;

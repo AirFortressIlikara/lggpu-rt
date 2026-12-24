@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# KCD layer mirrors the Mesa/gallium driver style (2-space indent).
+BasedOnStyle: Chromium
+Language: Cpp
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ColumnLimit: 80
+PointerAlignment: Left
+BreakBeforeBraces: Attach
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve

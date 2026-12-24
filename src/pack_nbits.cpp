@@ -128,8 +128,10 @@ void lggpu_dequant_nbits_strip_f32(
                         static_cast<int32_t>((w >> 20) & 0xfu),
                         static_cast<int32_t>((w >> 24) & 0xfu),
                         static_cast<int32_t>((w >> 28) & 0xfu)};
-                    const v4f lo_f = (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(lo_i))) - vzp) * vs;
-                    const v4f hi_f = (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(hi_i))) - vzp) * vs;
+                    const v4f lo_f =
+                        (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(lo_i))) - vzp) * vs;
+                    const v4f hi_f =
+                        (reinterpret_cast<v4f>(__lsx_vffint_s_w(reinterpret_cast<__m128i>(hi_i))) - vzp) * vs;
                     float* dst = out_kn + (k_base + v) * strip_n + j;
                     dst[0 * strip_n] = lo_f[0];
                     dst[1 * strip_n] = lo_f[1];

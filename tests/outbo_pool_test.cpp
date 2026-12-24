@@ -216,9 +216,9 @@ int main(void) {
                         failures.fetch_add(1);
                         continue;
                     }
-                    uint64_t looked_up = 0;
-                    if (!lggpu_rt_outbo_lookup(concurrent, cpu, &looked_up) ||
-                        looked_up != va) {
+                    uint64_t thread_va = 0;
+                    if (!lggpu_rt_outbo_lookup(concurrent, cpu, &thread_va) ||
+                        thread_va != va) {
                         failures.fetch_add(1);
                     }
                     lggpu_rt_outbo_free(concurrent, cpu);

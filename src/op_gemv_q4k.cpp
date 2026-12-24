@@ -52,7 +52,9 @@ void pack_q4k_weights(
         const int64_t sbk = item / tiles;
         const int64_t tile = item % tiles;
 
-        const size_t tile_byte_off = (static_cast<size_t>(sbk) * static_cast<size_t>(tiles) + static_cast<size_t>(tile)) * 304u * 16u;
+        const size_t tile_byte_off =
+            (static_cast<size_t>(sbk) * static_cast<size_t>(tiles) + static_cast<size_t>(tile)) *
+            304u * 16u;
         uint8_t* tile_ptr = w_dst + tile_byte_off;
         uint32_t* scm_tile = reinterpret_cast<uint32_t*>(tile_ptr + 256u * 16u);
         float* dmf_tile = reinterpret_cast<float*>(tile_ptr + 288u * 16u);

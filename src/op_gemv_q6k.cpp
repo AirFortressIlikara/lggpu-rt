@@ -41,7 +41,9 @@ void pack_q6k_weights(
         const int64_t sbk = item / tiles;
         const int64_t tile = item % tiles;
 
-        const size_t tile_byte_off = (static_cast<size_t>(sbk) * static_cast<size_t>(tiles) + static_cast<size_t>(tile)) * 424u * 16u;
+        const size_t tile_byte_off =
+            (static_cast<size_t>(sbk) * static_cast<size_t>(tiles) + static_cast<size_t>(tile)) *
+            424u * 16u;
         uint8_t* tile_ptr = reinterpret_cast<uint8_t*>(w_dst) + tile_byte_off;
         uint32_t* w_tile = reinterpret_cast<uint32_t*>(tile_ptr);
         uint8_t* sc_h0 = tile_ptr + 384u * 16u;

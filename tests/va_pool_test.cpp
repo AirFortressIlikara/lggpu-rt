@@ -279,16 +279,19 @@ int test_ensure_bo_contracts() {
     // Non-strict steps when fail_va collides, reuses when size >= want, grows on larger want.
     ctx.relocate_from = 0;
     ctx.fail_va = 0x710000000ULL;
-    if (!lggpu_rt_pool_ensure_bo(&gtt_ops, &bo, 4096, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false)) {
+    if (!lggpu_rt_pool_ensure_bo(
+            &gtt_ops, &bo, 4096, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false)) {
         return fail("ensure_bo: step fallback failed");
     }
     if (bo.va != 0x720000000ULL) return fail("ensure_bo: step offset mismatch");
     const int calls_before = ctx.gtt_calls;
-    if (!lggpu_rt_pool_ensure_bo(&gtt_ops, &bo, 2048, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false) ||
+    if (!lggpu_rt_pool_ensure_bo(
+            &gtt_ops, &bo, 2048, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false) ||
         ctx.gtt_calls != calls_before) {
         return fail("ensure_bo: did not reuse sufficient BO");
     }
-    if (!lggpu_rt_pool_ensure_bo(&gtt_ops, &bo, 8192, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false) ||
+    if (!lggpu_rt_pool_ensure_bo(
+            &gtt_ops, &bo, 8192, 0x710000000ULL, 1ULL << 28, 16ULL << 30, 0x1000000000ULL, false) ||
         bo.size != 8192) {
         return fail("ensure_bo: grow failed");
     }
@@ -352,7 +355,8 @@ int test_gap_pool() {
         return fail("gap_pool: suballoc alignment/reuse mismatch");
     }
     // GTT-first request that exceeds remaining space opens a new 32 MiB GTT chunk in gap 1 at 0x751000000.
-    // Wait: gap1 remaining from next_va = 0x741000000 + 256MiB = 0x751000000; with 32 MiB chunk, whole_end is 0x75D000000 (512MB? no 464MiB -> 14*32=448MiB -> 0x75D000000).
+    // Wait: gap1 remaining from next_va = 0x741000000 + 256 MiB = 0x751000000;
+    // with 32 MiB chunk, whole_end is 0x75D000000 (448 MiB = 14 * 32 MiB).
     lggpu_rt_gap_slice s3{};
     if (!lggpu_rt_gap_pool_alloc(pool, 260ULL << 20, 32ULL << 20, 0, &s3) || s3.is_vram || !s3.chunk_new) {
         return fail("gap_pool: i4 GTT-first chunk override mismatch");

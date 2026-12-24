@@ -437,7 +437,8 @@ struct BTileF32Cache {
         AllocFn&& alloc_fn,
         PackFn&& pack_fn,
         DropFn&& drop_fn,
-        BeforeEvictFn&& before_evict) {
+        BeforeEvictFn&& before_evict,
+        size_t extra_bytes = 0) {
         for (auto& e : entries) {
             if (e.b_root == b_root && e.sub_elems == sub_elems && e.kc == kc &&
                 e.nc == nc && e.kmax == kmax && e.n_pad == n_pad &&
@@ -448,12 +449,13 @@ struct BTileF32Cache {
         }
         const size_t want =
             static_cast<size_t>(kmax) * static_cast<size_t>(n_pad) * 4u;
-        if (want > cap_bytes) return Handle{};
+        const size_t total_want = want + extra_bytes;
+        if (total_want > cap_bytes) return Handle{};
         evict_lru_to_fit(
             entries,
             total_bytes,
             cap_bytes,
-            want,
+            total_want,
             [](const BTileF32Entry<Handle>& e) { return e.stamp; },
             [](const BTileF32Entry<Handle>& e) { return e.bo_bytes; },
             drop_fn,
@@ -462,8 +464,8 @@ struct BTileF32Cache {
         if (!bo) return Handle{};
         pack_fn(bo, want);
         entries.push_back(BTileF32Entry<Handle>{
-            b_root, sub_elems, kc, nc, kmax, n_pad, ldb, b_trans_nk, bo, want, ++clock});
-        total_bytes += want;
+            b_root, sub_elems, kc, nc, kmax, n_pad, ldb, b_trans_nk, bo, total_want, ++clock});
+        total_bytes += total_want;
         return bo;
     }
 
