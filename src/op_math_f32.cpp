@@ -93,7 +93,8 @@ inline __m128 lsx_exp_neg_f32(__m128 vx) {
     const __m128 v_zero = lsx_splat_f32(0.0f);
     __m128 vz = __lsx_vfsub_s(v_zero, vx);
     vz = __lsx_vfmax_s(v_minz, __lsx_vfmin_s(v_maxz, vz));
-    __m128 vn = __lsx_vfrint_s(__lsx_vfmul_s(vz, v_log2e));
+    __m128i ni = __lsx_vftint_w_s(__lsx_vfmul_s(vz, v_log2e));
+    __m128 vn = __lsx_vffint_s_w(ni);
     __m128 vf = __lsx_vfmadd_s(vn, v_ln2hi, vz);
     vf = __lsx_vfmadd_s(vn, v_ln2lo, vf);
     __m128 vp = __lsx_vfmadd_s(vf, v_c5, v_c4);
@@ -101,8 +102,7 @@ inline __m128 lsx_exp_neg_f32(__m128 vx) {
     vp = __lsx_vfmadd_s(vf, vp, v_c2);
     vp = __lsx_vfmadd_s(vf, vp, v_one);
     vp = __lsx_vfmadd_s(vf, vp, v_one);
-    __m128i ni = __lsx_vadd_w(__lsx_vftint_w_s(vn), v_127);
-    __m128 pow2 = reinterpret_cast<__m128>(__lsx_vslli_w(ni, 23));
+    __m128 pow2 = reinterpret_cast<__m128>(__lsx_vslli_w(__lsx_vadd_w(ni, v_127), 23));
     return __lsx_vfmul_s(vp, pow2);
 }
 #endif
@@ -247,12 +247,35 @@ bool lggpu_sigmoid_f32(float* dst, const float* src, int64_t n) {
     if (n < 0) return false;
     if (n == 0) return true;
     if (!dst || !src) return false;
+    constexpr int64_t kOmpThresh = 16384;
+    if (n >= kOmpThresh) {
+        const int64_t n_vec = n & ~int64_t(7);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n_vec; i += 8) {
+#if defined(__loongarch_sx)
+            const __m128 v_one = lsx_splat_f32(1.0f);
+            const __m128 y0 = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(lsx_ld_f32(src + i))));
+            const __m128 y1 = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(lsx_ld_f32(src + i + 4))));
+            __lsx_vst(y0, dst + i, 0);
+            __lsx_vst(y1, dst + i + 4, 0);
+#else
+            for (int64_t j = 0; j < 8; ++j) dst[i + j] = 1.0f / (1.0f + std::exp(-src[i + j]));
+#endif
+        }
+        for (int64_t i = n_vec; i < n; ++i) dst[i] = 1.0f / (1.0f + std::exp(-src[i]));
+        return true;
+    }
     int64_t i = 0;
 #if defined(__loongarch_sx)
     const __m128 v_one = lsx_splat_f32(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m128 y0 = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(lsx_ld_f32(src + i))));
+        const __m128 y1 = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(lsx_ld_f32(src + i + 4))));
+        __lsx_vst(y0, dst + i, 0);
+        __lsx_vst(y1, dst + i + 4, 0);
+    }
     for (; i + 4 <= n; i += 4) {
-        const __m128 vx = lsx_ld_f32(src + i);
-        const __m128 vy = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(vx)));
+        const __m128 vy = __lsx_vfdiv_s(v_one, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(lsx_ld_f32(src + i))));
         __lsx_vst(vy, dst + i, 0);
     }
 #endif
@@ -264,23 +287,36 @@ bool lggpu_tanh_f32(float* dst, const float* src, int64_t n) {
     if (n < 0) return false;
     if (n == 0) return true;
     if (!dst || !src) return false;
+    auto eval_vec = [](const float* s, float* d) {
+#if defined(__loongarch_sx)
+        const __m128 v_one = lsx_splat_f32(1.0f);
+        const __m128 v_neg_one = lsx_splat_f32(-1.0f);
+        const __m128 v_two = lsx_splat_f32(2.0f);
+        const __m128 v_hi = lsx_splat_f32(10.0f);
+        const __m128 v_lo = lsx_splat_f32(-10.0f);
+        const __m128 vc = __lsx_vfmax_s(v_lo, __lsx_vfmin_s(v_hi, lsx_ld_f32(s)));
+        const __m128 ve = lsx_exp_neg_f32(__lsx_vfmul_s(v_two, vc));
+        __m128 vy = __lsx_vfdiv_s(__lsx_vfsub_s(v_one, ve), __lsx_vfadd_s(v_one, ve));
+        vy = __lsx_vfmax_s(v_neg_one, __lsx_vfmin_s(v_one, vy));
+        __lsx_vst(vy, d, 0);
+#else
+        for (int j = 0; j < 4; ++j) d[j] = std::tanh(s[j]);
+#endif
+    };
+    constexpr int64_t kOmpThresh = 16384;
+    if (n >= kOmpThresh) {
+        const int64_t n_vec = n & ~int64_t(7);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n_vec; i += 8) {
+            eval_vec(src + i, dst + i);
+            eval_vec(src + i + 4, dst + i + 4);
+        }
+        for (int64_t i = n_vec; i < n; ++i) dst[i] = std::tanh(src[i]);
+        return true;
+    }
     int64_t i = 0;
 #if defined(__loongarch_sx)
-    const __m128 v_one = lsx_splat_f32(1.0f);
-    const __m128 v_neg_one = lsx_splat_f32(-1.0f);
-    const __m128 v_two = lsx_splat_f32(2.0f);
-    const __m128 v_hi = lsx_splat_f32(10.0f);
-    const __m128 v_lo = lsx_splat_f32(-10.0f);
-    for (; i + 4 <= n; i += 4) {
-        const __m128 vx = lsx_ld_f32(src + i);
-        const __m128 vc = __lsx_vfmax_s(v_lo, __lsx_vfmin_s(v_hi, vx));
-        const __m128 ve = lsx_exp_neg_f32(__lsx_vfmul_s(v_two, vc));
-        const __m128 num = __lsx_vfsub_s(v_one, ve);
-        const __m128 den = __lsx_vfadd_s(v_one, ve);
-        __m128 vy = __lsx_vfdiv_s(num, den);
-        vy = __lsx_vfmax_s(v_neg_one, __lsx_vfmin_s(v_one, vy));
-        __lsx_vst(vy, dst + i, 0);
-    }
+    for (; i + 4 <= n; i += 4) eval_vec(src + i, dst + i);
 #endif
     for (; i < n; ++i) dst[i] = std::tanh(src[i]);
     return true;
@@ -290,13 +326,36 @@ bool lggpu_silu_f32(float* dst, const float* src, int64_t n) {
     if (n < 0) return false;
     if (n == 0) return true;
     if (!dst || !src) return false;
+    constexpr int64_t kOmpThresh = 16384;
+    if (n >= kOmpThresh) {
+        const int64_t n_vec = n & ~int64_t(7);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n_vec; i += 8) {
+#if defined(__loongarch_sx)
+            const __m128 v_one = lsx_splat_f32(1.0f);
+            const __m128 x0 = lsx_ld_f32(src + i);
+            const __m128 x1 = lsx_ld_f32(src + i + 4);
+            __lsx_vst(__lsx_vfdiv_s(x0, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x0))), dst + i, 0);
+            __lsx_vst(__lsx_vfdiv_s(x1, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x1))), dst + i + 4, 0);
+#else
+            for (int64_t j = 0; j < 8; ++j) dst[i + j] = silu_scalar(src[i + j]);
+#endif
+        }
+        for (int64_t i = n_vec; i < n; ++i) dst[i] = silu_scalar(src[i]);
+        return true;
+    }
     int64_t i = 0;
 #if defined(__loongarch_sx)
     const __m128 v_one = lsx_splat_f32(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m128 x0 = lsx_ld_f32(src + i);
+        const __m128 x1 = lsx_ld_f32(src + i + 4);
+        __lsx_vst(__lsx_vfdiv_s(x0, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x0))), dst + i, 0);
+        __lsx_vst(__lsx_vfdiv_s(x1, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x1))), dst + i + 4, 0);
+    }
     for (; i + 4 <= n; i += 4) {
         __m128 vx = lsx_ld_f32(src + i);
-        __m128 vy = __lsx_vfdiv_s(vx, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(vx)));
-        __lsx_vst(vy, dst + i, 0);
+        __lsx_vst(__lsx_vfdiv_s(vx, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(vx))), dst + i, 0);
     }
 #endif
     for (; i < n; ++i) dst[i] = silu_scalar(src[i]);
@@ -307,22 +366,36 @@ bool lggpu_gelu_f32(float* dst, const float* src, int64_t n) {
     if (n < 0) return false;
     if (n == 0) return true;
     if (!dst || !src) return false;
-    int64_t i = 0;
+    auto eval_vec = [](const float* s, float* d) {
 #if defined(__loongarch_sx)
-    const __m128 v_one = lsx_splat_f32(1.0f);
-    const __m128 v_two = lsx_splat_f32(2.0f);
-    const __m128 v_k = lsx_splat_f32(0.7978845608028654f);
-    const __m128 v_c = lsx_splat_f32(0.044715f);
-    for (; i + 4 <= n; i += 4) {
-        const __m128 vx = lsx_ld_f32(src + i);
+        const __m128 v_one = lsx_splat_f32(1.0f);
+        const __m128 v_two = lsx_splat_f32(2.0f);
+        const __m128 v_k = lsx_splat_f32(0.7978845608028654f);
+        const __m128 v_c = lsx_splat_f32(0.044715f);
+        const __m128 vx = lsx_ld_f32(s);
         const __m128 vx2 = __lsx_vfmul_s(vx, vx);
         const __m128 vx3 = __lsx_vfmul_s(vx2, vx);
         const __m128 vu = __lsx_vfmul_s(v_k, __lsx_vfmadd_s(v_c, vx3, vx));
         const __m128 ve = lsx_exp_neg_f32(__lsx_vfmul_s(v_two, vu));
-        // 0.5 * x * (1 + (1 - e) / (1 + e)) == x / (1 + e)
-        const __m128 vy = __lsx_vfdiv_s(vx, __lsx_vfadd_s(v_one, ve));
-        __lsx_vst(vy, dst + i, 0);
+        __lsx_vst(__lsx_vfdiv_s(vx, __lsx_vfadd_s(v_one, ve)), d, 0);
+#else
+        for (int j = 0; j < 4; ++j) d[j] = gelu_scalar(s[j]);
+#endif
+    };
+    constexpr int64_t kOmpThresh = 16384;
+    if (n >= kOmpThresh) {
+        const int64_t n_vec = n & ~int64_t(7);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n_vec; i += 8) {
+            eval_vec(src + i, dst + i);
+            eval_vec(src + i + 4, dst + i + 4);
+        }
+        for (int64_t i = n_vec; i < n; ++i) dst[i] = gelu_scalar(src[i]);
+        return true;
     }
+    int64_t i = 0;
+#if defined(__loongarch_sx)
+    for (; i + 4 <= n; i += 4) eval_vec(src + i, dst + i);
 #endif
     for (; i < n; ++i) dst[i] = gelu_scalar(src[i]);
     return true;
@@ -332,9 +405,37 @@ bool lggpu_swiglu_f32(float* dst, const float* gate, const float* up, int64_t n)
     if (n < 0) return false;
     if (n == 0) return true;
     if (!dst || !gate || !up) return false;
+    constexpr int64_t kOmpThresh = 16384;
+    if (n >= kOmpThresh) {
+        const int64_t n_vec = n & ~int64_t(7);
+#pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < n_vec; i += 8) {
+#if defined(__loongarch_sx)
+            const __m128 v_one = lsx_splat_f32(1.0f);
+            const __m128 x0 = lsx_ld_f32(gate + i);
+            const __m128 x1 = lsx_ld_f32(gate + i + 4);
+            const __m128 s0 = __lsx_vfdiv_s(x0, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x0)));
+            const __m128 s1 = __lsx_vfdiv_s(x1, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x1)));
+            __lsx_vst(__lsx_vfmul_s(s0, lsx_ld_f32(up + i)), dst + i, 0);
+            __lsx_vst(__lsx_vfmul_s(s1, lsx_ld_f32(up + i + 4)), dst + i + 4, 0);
+#else
+            for (int64_t j = 0; j < 8; ++j) dst[i + j] = silu_scalar(gate[i + j]) * up[i + j];
+#endif
+        }
+        for (int64_t i = n_vec; i < n; ++i) dst[i] = silu_scalar(gate[i]) * up[i];
+        return true;
+    }
     int64_t i = 0;
 #if defined(__loongarch_sx)
     const __m128 v_one = lsx_splat_f32(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        const __m128 x0 = lsx_ld_f32(gate + i);
+        const __m128 x1 = lsx_ld_f32(gate + i + 4);
+        const __m128 s0 = __lsx_vfdiv_s(x0, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x0)));
+        const __m128 s1 = __lsx_vfdiv_s(x1, __lsx_vfadd_s(v_one, lsx_exp_neg_f32(x1)));
+        __lsx_vst(__lsx_vfmul_s(s0, lsx_ld_f32(up + i)), dst + i, 0);
+        __lsx_vst(__lsx_vfmul_s(s1, lsx_ld_f32(up + i + 4)), dst + i + 4, 0);
+    }
     for (; i + 4 <= n; i += 4) {
         __m128 vx = lsx_ld_f32(gate + i);
         __m128 vu = lsx_ld_f32(up + i);
@@ -350,6 +451,7 @@ bool lggpu_softmax_f32(float* dst, const float* src, int64_t rows, int64_t cols)
     if (rows < 0 || cols < 0) return false;
     if (rows == 0 || cols == 0) return true;
     if (!dst || !src) return false;
+#pragma omp parallel for schedule(static) if (rows >= 8 && rows * cols >= 16384)
     for (int64_t r = 0; r < rows; ++r) {
         const float* srow = src + r * cols;
         float* drow = dst + r * cols;
@@ -415,6 +517,7 @@ bool lggpu_rmsnorm_f32(
     if (rows == 0 || cols == 0) return true;
     if (!dst || !src) return false;
     const float inv_cols = 1.0f / static_cast<float>(cols);
+#pragma omp parallel for schedule(static) if (rows >= 8 && rows * cols >= 16384)
     for (int64_t r = 0; r < rows; ++r) {
         const float* srow = src + r * cols;
         float* drow = dst + r * cols;
@@ -456,6 +559,7 @@ bool lggpu_layernorm_f32(
     if (rows == 0 || cols == 0) return true;
     if (!dst || !src) return false;
     const float inv_cols = 1.0f / static_cast<float>(cols);
+#pragma omp parallel for schedule(static) if (rows >= 8 && rows * cols >= 16384)
     for (int64_t r = 0; r < rows; ++r) {
         const float* srow = src + r * cols;
         float* drow = dst + r * cols;
@@ -510,19 +614,49 @@ bool lggpu_rope_f32(
     if (rope_dim > head_dim || (rope_dim & 1) != 0 || freq_base <= 0.0f) return false;
     const int64_t half = rope_dim / 2;
     const double inv_rope_dim = 1.0 / static_cast<double>(rope_dim);
+    float cos_stack[256], sin_stack[256];
+    float* cos_tab = cos_stack;
+    float* sin_tab = sin_stack;
+    bool heap_tab = false;
+    if (half > 256) {
+        cos_tab = new float[half];
+        sin_tab = new float[half];
+        heap_tab = true;
+    }
     for (int64_t i = 0; i < half; ++i) {
         const double inv_freq =
             std::pow(static_cast<double>(freq_base), -static_cast<double>(2 * i) * inv_rope_dim);
         const double theta = static_cast<double>(pos) * inv_freq;
-        const float cos_t = static_cast<float>(std::cos(theta));
-        const float sin_t = static_cast<float>(std::sin(theta));
-        for (int64_t h = 0; h < n_heads; ++h) {
-            float* hp = x + h * head_dim;
+        cos_tab[i] = static_cast<float>(std::cos(theta));
+        sin_tab[i] = static_cast<float>(std::sin(theta));
+    }
+    // Head-outer, dim-inner: contiguous cache lines within each head + LSX 4-wide.
+#pragma omp parallel for schedule(static) if (n_heads >= 64)
+    for (int64_t h = 0; h < n_heads; ++h) {
+        float* hp = x + h * head_dim;
+        int64_t i = 0;
+#if defined(__loongarch_sx)
+        for (; i + 4 <= half; i += 4) {
+            const __m128 vx0 = lsx_ld_f32(hp + i);
+            const __m128 vx1 = lsx_ld_f32(hp + i + half);
+            const __m128 vc = lsx_ld_f32(cos_tab + i);
+            const __m128 vs = lsx_ld_f32(sin_tab + i);
+            const __m128 ny0 = __lsx_vfsub_s(__lsx_vfmul_s(vx0, vc), __lsx_vfmul_s(vx1, vs));
+            const __m128 ny1 = __lsx_vfmadd_s(vx0, vs, __lsx_vfmul_s(vx1, vc));
+            __lsx_vst(ny0, hp + i, 0);
+            __lsx_vst(ny1, hp + i + half, 0);
+        }
+#endif
+        for (; i < half; ++i) {
             const float x0 = hp[i];
             const float x1 = hp[i + half];
-            hp[i] = x0 * cos_t - x1 * sin_t;
-            hp[i + half] = x0 * sin_t + x1 * cos_t;
+            hp[i] = x0 * cos_tab[i] - x1 * sin_tab[i];
+            hp[i + half] = x0 * sin_tab[i] + x1 * cos_tab[i];
         }
+    }
+    if (heap_tab) {
+        delete[] cos_tab;
+        delete[] sin_tab;
     }
     return true;
 }
@@ -564,54 +698,109 @@ bool lggpu_conv2d_f32(
     const int64_t cout_per_g = c_out / groups;
     if (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 && pad_w == 0) {
         const int64_t spatial = h_out * w_out;
+#pragma omp parallel for schedule(static) collapse(2) if (n * c_out >= 16)
         for (int64_t bi = 0; bi < n; ++bi) {
-            for (int64_t g = 0; g < groups; ++g) {
-                for (int64_t oc_l = 0; oc_l < cout_per_g; ++oc_l) {
-                    const int64_t oc = g * cout_per_g + oc_l;
-                    const float bval = bias ? bias[oc] : 0.0f;
-                    float* out_plane = dst + (bi * c_out + oc) * spatial;
-                    for (int64_t j = 0; j < spatial; ++j) out_plane[j] = bval;
-                    const float* w_oc = weight + oc * cin_per_g;
-                    for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
-                        const int64_t ic = g * cin_per_g + ic_l;
-                        const float* in_plane = input + (bi * c_in + ic) * spatial;
-                        lggpu_axpy_f32(out_plane, in_plane, w_oc[ic_l], spatial);
+            for (int64_t oc = 0; oc < c_out; ++oc) {
+                const int64_t g = oc / cout_per_g;
+                const float bval = bias ? bias[oc] : 0.0f;
+                float* out_plane = dst + (bi * c_out + oc) * spatial;
+                for (int64_t j = 0; j < spatial; ++j) out_plane[j] = bval;
+                const float* w_oc = weight + oc * cin_per_g;
+                for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
+                    const int64_t ic = g * cin_per_g + ic_l;
+                    const float* in_plane = input + (bi * c_in + ic) * spatial;
+                    lggpu_axpy_f32(out_plane, in_plane, w_oc[ic_l], spatial);
+                }
+            }
+        }
+        return true;
+    }
+    if (stride_w == 1 && dil_w == 1) {
+        // Vectorized output-row AXPY fast path: hoists w[r,s] into LSX register and streams contiguous ow.
+#pragma omp parallel for schedule(static) collapse(2) if (n * c_out >= 8)
+        for (int64_t bi = 0; bi < n; ++bi) {
+            for (int64_t oc = 0; oc < c_out; ++oc) {
+                const int64_t g = oc / cout_per_g;
+                const float bval = bias ? bias[oc] : 0.0f;
+                float* out_plane = dst + (bi * c_out + oc) * h_out * w_out;
+                const int64_t spatial = h_out * w_out;
+                for (int64_t j = 0; j < spatial; ++j) out_plane[j] = bval;
+                const float* w_oc = weight + oc * cin_per_g * kh * kw;
+                for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
+                    const int64_t ic = g * cin_per_g + ic_l;
+                    const float* in_plane = input + (bi * c_in + ic) * h_in * w_in;
+                    const float* w_ic = w_oc + ic_l * kh * kw;
+                    for (int64_t r = 0; r < kh; ++r) {
+                        const float* w_row = w_ic + r * kw;
+                        for (int64_t s = 0; s < kw; ++s) {
+                            const float wv = w_row[s];
+                            if (wv == 0.0f) continue;
+                            // Valid ow range: 0 <= ow + s - pad_w < w_in
+                            const int64_t ow_start = std::max<int64_t>(0, pad_w - s);
+                            const int64_t ow_end = std::min<int64_t>(w_out, w_in + pad_w - s);
+                            const int64_t len = ow_end - ow_start;
+                            if (len <= 0) continue;
+                            const int64_t iw_start = ow_start + s - pad_w;
+#if defined(__loongarch_sx)
+                            const __m128 vw = lsx_splat_f32(wv);
+#endif
+                            for (int64_t oh = 0; oh < h_out; ++oh) {
+                                const int64_t ih = oh * stride_h - pad_h + r * dil_h;
+                                if (ih < 0 || ih >= h_in) continue;
+                                const float* src_p = in_plane + ih * w_in + iw_start;
+                                float* dst_p = out_plane + oh * w_out + ow_start;
+                                int64_t j = 0;
+#if defined(__loongarch_sx)
+                                for (; j + 8 <= len; j += 8) {
+                                    __lsx_vst(__lsx_vfmadd_s(vw, lsx_ld_f32(src_p + j), lsx_ld_f32(dst_p + j)),
+                                              dst_p + j, 0);
+                                    __lsx_vst(
+                                        __lsx_vfmadd_s(vw, lsx_ld_f32(src_p + j + 4), lsx_ld_f32(dst_p + j + 4)),
+                                        dst_p + j + 4, 0);
+                                }
+                                for (; j + 4 <= len; j += 4) {
+                                    __lsx_vst(__lsx_vfmadd_s(vw, lsx_ld_f32(src_p + j), lsx_ld_f32(dst_p + j)),
+                                              dst_p + j, 0);
+                                }
+#endif
+                                for (; j < len; ++j) dst_p[j] += src_p[j] * wv;
+                            }
+                        }
                     }
                 }
             }
         }
         return true;
     }
+#pragma omp parallel for schedule(static) collapse(2) if (n * c_out >= 8)
     for (int64_t bi = 0; bi < n; ++bi) {
-        for (int64_t g = 0; g < groups; ++g) {
-            for (int64_t oc_l = 0; oc_l < cout_per_g; ++oc_l) {
-                const int64_t oc = g * cout_per_g + oc_l;
-                const float bval = bias ? bias[oc] : 0.0f;
-                float* out_plane = dst + (bi * c_out + oc) * h_out * w_out;
-                const float* w_oc = weight + oc * cin_per_g * kh * kw;
-                for (int64_t oh = 0; oh < h_out; ++oh) {
-                    const int64_t ih_base = oh * stride_h - pad_h;
-                    for (int64_t ow = 0; ow < w_out; ++ow) {
-                        const int64_t iw_base = ow * stride_w - pad_w;
-                        float acc = bval;
-                        for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
-                            const int64_t ic = g * cin_per_g + ic_l;
-                            const float* in_plane = input + (bi * c_in + ic) * h_in * w_in;
-                            const float* w_ic = w_oc + ic_l * kh * kw;
-                            for (int64_t r = 0; r < kh; ++r) {
-                                const int64_t ih = ih_base + r * dil_h;
-                                if (ih < 0 || ih >= h_in) continue;
-                                const float* in_row = in_plane + ih * w_in;
-                                const float* w_row = w_ic + r * kw;
-                                for (int64_t s = 0; s < kw; ++s) {
-                                    const int64_t iw = iw_base + s * dil_w;
-                                    if (iw < 0 || iw >= w_in) continue;
-                                    acc += in_row[iw] * w_row[s];
-                                }
+        for (int64_t oc = 0; oc < c_out; ++oc) {
+            const int64_t g = oc / cout_per_g;
+            const float bval = bias ? bias[oc] : 0.0f;
+            float* out_plane = dst + (bi * c_out + oc) * h_out * w_out;
+            const float* w_oc = weight + oc * cin_per_g * kh * kw;
+            for (int64_t oh = 0; oh < h_out; ++oh) {
+                const int64_t ih_base = oh * stride_h - pad_h;
+                for (int64_t ow = 0; ow < w_out; ++ow) {
+                    const int64_t iw_base = ow * stride_w - pad_w;
+                    float acc = bval;
+                    for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
+                        const int64_t ic = g * cin_per_g + ic_l;
+                        const float* in_plane = input + (bi * c_in + ic) * h_in * w_in;
+                        const float* w_ic = w_oc + ic_l * kh * kw;
+                        for (int64_t r = 0; r < kh; ++r) {
+                            const int64_t ih = ih_base + r * dil_h;
+                            if (ih < 0 || ih >= h_in) continue;
+                            const float* in_row = in_plane + ih * w_in;
+                            const float* w_row = w_ic + r * kw;
+                            for (int64_t s = 0; s < kw; ++s) {
+                                const int64_t iw = iw_base + s * dil_w;
+                                if (iw < 0 || iw >= w_in) continue;
+                                acc += in_row[iw] * w_row[s];
                             }
                         }
-                        out_plane[oh * w_out + ow] = acc;
                     }
+                    out_plane[oh * w_out + ow] = acc;
                 }
             }
         }
@@ -640,10 +829,35 @@ bool lggpu_maxpool2d_f32(
     if (h_out <= 0 || w_out <= 0) return false;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
+    const bool fast_2x2 = (kh == 2 && kw == 2 && stride_h == 2 && stride_w == 2 && pad_h == 0 && pad_w == 0);
+#pragma omp parallel for schedule(static) collapse(2) if (n * c >= 4 && n * c * h_out * w_out >= 16384)
     for (int64_t bi = 0; bi < n; ++bi) {
         for (int64_t ch = 0; ch < c; ++ch) {
             const float* in_plane = input + (bi * c + ch) * h_in * w_in;
             float* out_plane = dst + (bi * c + ch) * h_out * w_out;
+            if (fast_2x2) {
+                for (int64_t oh = 0; oh < h_out; ++oh) {
+                    const float* r0 = in_plane + (oh * 2) * w_in;
+                    const float* r1 = r0 + w_in;
+                    float* o = out_plane + oh * w_out;
+                    int64_t ow = 0;
+#if defined(__loongarch_sx)
+                    for (; ow + 4 <= w_out; ow += 4) {
+                        const __m128 m0 = __lsx_vfmax_s(lsx_ld_f32(r0 + ow * 2), lsx_ld_f32(r1 + ow * 2));
+                        const __m128 m1 = __lsx_vfmax_s(lsx_ld_f32(r0 + ow * 2 + 4), lsx_ld_f32(r1 + ow * 2 + 4));
+                        const __m128i ev = __lsx_vpickev_w(reinterpret_cast<__m128i>(m1), reinterpret_cast<__m128i>(m0));
+                        const __m128i od = __lsx_vpickod_w(reinterpret_cast<__m128i>(m1), reinterpret_cast<__m128i>(m0));
+                        __lsx_vst(__lsx_vfmax_s(reinterpret_cast<__m128>(ev), reinterpret_cast<__m128>(od)), o + ow, 0);
+                    }
+#endif
+                    for (; ow < w_out; ++ow) {
+                        const float a = r0[ow * 2] > r0[ow * 2 + 1] ? r0[ow * 2] : r0[ow * 2 + 1];
+                        const float b = r1[ow * 2] > r1[ow * 2 + 1] ? r1[ow * 2] : r1[ow * 2 + 1];
+                        o[ow] = a > b ? a : b;
+                    }
+                }
+                continue;
+            }
             for (int64_t oh = 0; oh < h_out; ++oh) {
                 const int64_t ih_base = oh * stride_h - pad_h;
                 for (int64_t ow = 0; ow < w_out; ++ow) {
@@ -687,10 +901,37 @@ bool lggpu_avgpool2d_f32(
     const int64_t w_out = (w_in + 2 * pad_w - kw) / stride_w + 1;
     if (h_out <= 0 || w_out <= 0) return false;
 
+    const bool fast_2x2 = (kh == 2 && kw == 2 && stride_h == 2 && stride_w == 2 && pad_h == 0 && pad_w == 0);
+#pragma omp parallel for schedule(static) collapse(2) if (n * c >= 4 && n * c * h_out * w_out >= 16384)
     for (int64_t bi = 0; bi < n; ++bi) {
         for (int64_t ch = 0; ch < c; ++ch) {
             const float* in_plane = input + (bi * c + ch) * h_in * w_in;
             float* out_plane = dst + (bi * c + ch) * h_out * w_out;
+            if (fast_2x2) {
+#if defined(__loongarch_sx)
+                const __m128 vq = lsx_splat_f32(0.25f);
+#endif
+                for (int64_t oh = 0; oh < h_out; ++oh) {
+                    const float* r0 = in_plane + (oh * 2) * w_in;
+                    const float* r1 = r0 + w_in;
+                    float* o = out_plane + oh * w_out;
+                    int64_t ow = 0;
+#if defined(__loongarch_sx)
+                    for (; ow + 4 <= w_out; ow += 4) {
+                        const __m128 s0 = __lsx_vfadd_s(lsx_ld_f32(r0 + ow * 2), lsx_ld_f32(r1 + ow * 2));
+                        const __m128 s1 = __lsx_vfadd_s(lsx_ld_f32(r0 + ow * 2 + 4), lsx_ld_f32(r1 + ow * 2 + 4));
+                        const __m128i ev = __lsx_vpickev_w(reinterpret_cast<__m128i>(s1), reinterpret_cast<__m128i>(s0));
+                        const __m128i od = __lsx_vpickod_w(reinterpret_cast<__m128i>(s1), reinterpret_cast<__m128i>(s0));
+                        __lsx_vst(__lsx_vfmul_s(__lsx_vfadd_s(reinterpret_cast<__m128>(ev), reinterpret_cast<__m128>(od)), vq),
+                                  o + ow, 0);
+                    }
+#endif
+                    for (; ow < w_out; ++ow) {
+                        o[ow] = (r0[ow * 2] + r0[ow * 2 + 1] + r1[ow * 2] + r1[ow * 2 + 1]) * 0.25f;
+                    }
+                }
+                continue;
+            }
             for (int64_t oh = 0; oh < h_out; ++oh) {
                 const int64_t ih_base = oh * stride_h - pad_h;
                 for (int64_t ow = 0; ow < w_out; ++ow) {

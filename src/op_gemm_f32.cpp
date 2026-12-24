@@ -690,17 +690,34 @@ bool lggpu_conv2d_gpu_f32(
                                     static_cast<size_t>(spatial);
                             for (int64_t oh = 0; oh < h_out; ++oh) {
                                 const int64_t ih = oh * stride_h - pad_h + r * dil_h;
+                                float* dst_row = col_row + oh * w_out;
                                 if (ih < 0 || ih >= h_in) {
-                                    std::memset(
-                                        col_row + oh * w_out, 0,
-                                        static_cast<size_t>(w_out) * sizeof(float));
+                                    std::memset(dst_row, 0, static_cast<size_t>(w_out) * sizeof(float));
                                     continue;
                                 }
                                 const float* in_row = in_plane + ih * w_in;
-                                for (int64_t ow = 0; ow < w_out; ++ow) {
-                                    const int64_t iw = ow * stride_w - pad_w + s * dil_w;
-                                    col_row[oh * w_out + ow] =
-                                        (iw >= 0 && iw < w_in) ? in_row[iw] : 0.0f;
+                                if (stride_w == 1 && dil_w == 1) {
+                                    const int64_t ow_start = std::max<int64_t>(0, pad_w - s);
+                                    const int64_t ow_end = std::min<int64_t>(w_out, w_in + pad_w - s);
+                                    if (ow_start > 0) {
+                                        std::memset(dst_row, 0, static_cast<size_t>(ow_start) * sizeof(float));
+                                    }
+                                    if (ow_end > ow_start) {
+                                        std::memcpy(
+                                            dst_row + ow_start,
+                                            in_row + (ow_start + s - pad_w),
+                                            static_cast<size_t>(ow_end - ow_start) * sizeof(float));
+                                    }
+                                    if (ow_end < w_out) {
+                                        std::memset(
+                                            dst_row + ow_end, 0,
+                                            static_cast<size_t>(w_out - ow_end) * sizeof(float));
+                                    }
+                                } else {
+                                    for (int64_t ow = 0; ow < w_out; ++ow) {
+                                        const int64_t iw = ow * stride_w - pad_w + s * dil_w;
+                                        dst_row[ow] = (iw >= 0 && iw < w_in) ? in_row[iw] : 0.0f;
+                                    }
                                 }
                             }
                         }
