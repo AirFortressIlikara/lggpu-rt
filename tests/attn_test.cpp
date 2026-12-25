@@ -176,6 +176,40 @@ void test_rope_interleaved() {
     }
 }
 
+void test_kv_append() {
+    const int64_t NKVH = 2, MAX_LEN = 12, D = 8, SEQ = 3, OFF = 4;
+    std::vector<float> kc(NKVH * MAX_LEN * D, -1.0f), vc(NKVH * MAX_LEN * D, -2.0f);
+    std::vector<uint16_t> kc16(kc.size(), 0), vc16(vc.size(), 0);
+    std::vector<float> kn(NKVH * SEQ * D), vn(NKVH * SEQ * D);
+    for (size_t i = 0; i < kn.size(); ++i) {
+        kn[i] = 0.25f * float(i + 1);
+        vn[i] = -0.125f * float(i + 1);
+    }
+    check(lggpu_kv_append_f32(kc.data(), vc.data(), kn.data(), vn.data(), NKVH, SEQ, OFF, MAX_LEN, D),
+          "kv_append_f32 ok");
+    check(lggpu_kv_append_f16_from_f32(kc16.data(), vc16.data(), kn.data(), vn.data(), NKVH, SEQ, OFF, MAX_LEN, D),
+          "kv_append_f16 ok");
+    for (int64_t h = 0; h < NKVH; ++h) {
+        for (int64_t i = 0; i < SEQ * D; ++i) {
+            check(kc[(h * MAX_LEN + OFF) * D + i] == kn[h * SEQ * D + i], "kv_append k exact");
+            check(vc[(h * MAX_LEN + OFF) * D + i] == vn[h * SEQ * D + i], "kv_append v exact");
+            check(kc16[(h * MAX_LEN + OFF) * D + i] == f32_to_fp16(kn[h * SEQ * D + i]), "kv_append k16");
+            check(vc16[(h * MAX_LEN + OFF) * D + i] == f32_to_fp16(vn[h * SEQ * D + i]), "kv_append v16");
+        }
+    }
+    // End-to-end check: append into f16 cache and decode from it matches f32 reference within fp16 tol
+    std::vector<float> q(4 * D, 0.1f), o32(4 * D, 0.0f), o16(4 * D, 0.0f);
+    check(lggpu_gqa_decode_f32(o32.data(), q.data(), kc.data() + OFF * D, vc.data() + OFF * D,
+                               4, NKVH, SEQ, MAX_LEN * D, D, 0.0f, 0), "decode after append f32");
+    check(lggpu_gqa_decode_f16kv_f32(o16.data(), q.data(), kc16.data() + OFF * D, vc16.data() + OFF * D,
+                                     4, NKVH, SEQ, MAX_LEN * D, D, 0.0f, 0), "decode after append f16");
+    float max_err = 0.0f;
+    for (size_t i = 0; i < o32.size(); ++i) max_err = std::max(max_err, std::abs(o32[i] - o16[i]));
+    check(max_err < 1e-2f, "decode after append f16 matches f32");
+    check(!lggpu_kv_append_f32(kc.data(), vc.data(), kn.data(), vn.data(), NKVH, SEQ, MAX_LEN, MAX_LEN, D),
+          "kv_append overflow rejected");
+}
+
 void test_invalid() {
     float buf[16]{};
     check(!lggpu_sdpa_f32(buf, buf, buf, buf, nullptr, 1, 5, 2, 1, 1, 4, 0.0f, false), "bad gqa ratio");
@@ -189,6 +223,7 @@ int main() {
     test_sdpa();
     test_gqa_decode();
     test_rope_interleaved();
+    test_kv_append();
     test_invalid();
     if (g_failures > 0) {
         std::fprintf(stderr, "lggpu_attn_test: %d failure(s)\n", g_failures);

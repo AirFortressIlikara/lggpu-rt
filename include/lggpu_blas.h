@@ -369,6 +369,28 @@ bool lggpu_gqa_decode_f16kv_f32(
     int64_t head_dim,
     float scale,
     int64_t window);
+/* Append [n_kv_heads, seq_len, head_dim] FP32 K/V into [n_kv_heads, max_kv_len, head_dim] cache at pos_offset. */
+bool lggpu_kv_append_f32(
+    float* k_cache,
+    float* v_cache,
+    const float* k_new,
+    const float* v_new,
+    int64_t n_kv_heads,
+    int64_t seq_len,
+    int64_t pos_offset,
+    int64_t max_kv_len,
+    int64_t head_dim);
+/* Convert and append [n_kv_heads, seq_len, head_dim] FP32 K/V into IEEE FP16 KV cache at pos_offset. */
+bool lggpu_kv_append_f16_from_f32(
+    uint16_t* k_cache_f16,
+    uint16_t* v_cache_f16,
+    const float* k_new,
+    const float* v_new,
+    int64_t n_kv_heads,
+    int64_t seq_len,
+    int64_t pos_offset,
+    int64_t max_kv_len,
+    int64_t head_dim);
 /* General NCHW FP32 Conv2d (supports stride, pad, dilation, groups, optional bias). */
 bool lggpu_conv2d_f32(
     float* dst,
