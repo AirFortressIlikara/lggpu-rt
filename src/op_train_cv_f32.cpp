@@ -693,9 +693,24 @@ bool lggpu_im2col_f32(
                 continue;
             }
             const float* srow = src_ch + ih * w;
-            for (int64_t ow = 0; ow < w_out; ++ow) {
-                const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
-                drow[ow] = (iw >= 0 && iw < w) ? srow[iw] : 0.0f;
+            if (stride_w == 1) {
+                const int64_t iw_off = -pad_w + kw_i * dil_w;
+                const int64_t ow0 = std::max<int64_t>(0, -iw_off);
+                const int64_t ow1 = std::min<int64_t>(w_out, w - iw_off);
+                if (ow0 > 0) std::memset(drow, 0, static_cast<size_t>(ow0) * sizeof(float));
+                if (ow1 > ow0) {
+                    std::memcpy(drow + ow0, srow + iw_off + ow0,
+                                static_cast<size_t>(ow1 - ow0) * sizeof(float));
+                }
+                if (ow1 < w_out) {
+                    std::memset(drow + std::max<int64_t>(ow0, ow1), 0,
+                                static_cast<size_t>(w_out - std::max<int64_t>(ow0, ow1)) * sizeof(float));
+                }
+            } else {
+                for (int64_t ow = 0; ow < w_out; ++ow) {
+                    const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
+                    drow[ow] = (iw >= 0 && iw < w) ? srow[iw] : 0.0f;
+                }
             }
         }
     }
@@ -726,21 +741,47 @@ bool lggpu_col2im_f32(
 
     const int64_t out_hw = h_out * w_out;
     const int64_t in_hw = h * w;
-    std::memset(im, 0, static_cast<size_t>(c * in_hw) * sizeof(float));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (c * kh * kw * out_hw >= 16384)
+#endif
     for (int64_t ch = 0; ch < c; ++ch) {
         float* dst_ch = im + ch * in_hw;
+        std::memset(dst_ch, 0, static_cast<size_t>(in_hw) * sizeof(float));
         for (int64_t kh_i = 0; kh_i < kh; ++kh_i) {
             for (int64_t kw_i = 0; kw_i < kw; ++kw_i) {
                 const int64_t cc = (ch * kh + kh_i) * kw + kw_i;
                 const float* src_row = col + cc * out_hw;
-                for (int64_t oh = 0; oh < h_out; ++oh) {
-                    const int64_t ih = oh * stride_h - pad_h + kh_i * dil_h;
-                    if (ih < 0 || ih >= h) continue;
-                    float* drow = dst_ch + ih * w;
-                    const float* srow = src_row + oh * w_out;
-                    for (int64_t ow = 0; ow < w_out; ++ow) {
-                        const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
-                        if (iw >= 0 && iw < w) drow[iw] += srow[ow];
+                if (stride_w == 1) {
+                    const int64_t iw_off = -pad_w + kw_i * dil_w;
+                    const int64_t ow0 = std::max<int64_t>(0, -iw_off);
+                    const int64_t ow1 = std::min<int64_t>(w_out, w - iw_off);
+                    if (ow1 <= ow0) continue;
+                    const int64_t len = ow1 - ow0;
+                    for (int64_t oh = 0; oh < h_out; ++oh) {
+                        const int64_t ih = oh * stride_h - pad_h + kh_i * dil_h;
+                        if (ih < 0 || ih >= h) continue;
+                        float* dptr = dst_ch + ih * w + iw_off + ow0;
+                        const float* sptr = src_row + oh * w_out + ow0;
+                        int64_t i = 0;
+#if defined(__loongarch_sx)
+                        for (; i + 4 <= len; i += 4) {
+                            const __m128 vd = reinterpret_cast<__m128>(__lsx_vld(dptr + i, 0));
+                            const __m128 vs = reinterpret_cast<__m128>(__lsx_vld(sptr + i, 0));
+                            __lsx_vst(__lsx_vfadd_s(vd, vs), dptr + i, 0);
+                        }
+#endif
+                        for (; i < len; ++i) dptr[i] += sptr[i];
+                    }
+                } else {
+                    for (int64_t oh = 0; oh < h_out; ++oh) {
+                        const int64_t ih = oh * stride_h - pad_h + kh_i * dil_h;
+                        if (ih < 0 || ih >= h) continue;
+                        float* drow = dst_ch + ih * w;
+                        const float* srow = src_row + oh * w_out;
+                        for (int64_t ow = 0; ow < w_out; ++ow) {
+                            const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
+                            if (iw >= 0 && iw < w) drow[iw] += srow[ow];
+                        }
                     }
                 }
             }
