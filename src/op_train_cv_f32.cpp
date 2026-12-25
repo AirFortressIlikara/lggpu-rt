@@ -1013,6 +1013,9 @@ bool lggpu_conv2d_backward_input_f32(
     for (int64_t bi = 0; bi < n; ++bi) {
         const float* dy = doutput + bi * out_chw;
         // col[k, out_hw] = weight^T[k, c_out] @ dy[c_out, out_hw]
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (k * out_hw >= 16384)
+#endif
         for (int64_t ki = 0; ki < k; ++ki) {
             float* crow = col.data() + ki * out_hw;
             std::memset(crow, 0, static_cast<size_t>(out_hw) * sizeof(float));
@@ -1020,7 +1023,18 @@ bool lggpu_conv2d_backward_input_f32(
                 const float wv = weight[co * k + ki];
                 if (wv == 0.0f) continue;
                 const float* drow = dy + co * out_hw;
-                for (int64_t s = 0; s < out_hw; ++s) crow[s] += wv * drow[s];
+                int64_t s = 0;
+#if defined(__loongarch_sx)
+                uint32_t wbits = 0;
+                std::memcpy(&wbits, &wv, sizeof(wbits));
+                const __m128 vw = reinterpret_cast<__m128>(__lsx_vreplgr2vr_w(static_cast<int>(wbits)));
+                for (; s + 4 <= out_hw; s += 4) {
+                    const __m128 vc = reinterpret_cast<__m128>(__lsx_vld(crow + s, 0));
+                    const __m128 vd = reinterpret_cast<__m128>(__lsx_vld(drow + s, 0));
+                    __lsx_vst(__lsx_vfmadd_s(vd, vw, vc), crow + s, 0);
+                }
+#endif
+                for (; s < out_hw; ++s) crow[s] += wv * drow[s];
             }
         }
         if (!lggpu_col2im_f32(
