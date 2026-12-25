@@ -152,6 +152,20 @@ bool launch_fgemm32_tile_async(
     if (blocks == 0 || blocks > 1024) return false;
     const uint32_t items = blocks * 32u;
 
+    /* For SM-staged kernels, patch the loop bound to k_eff (rounded up to 4,
+     * min 16) so non-tier K values (e.g. 768, 1536, 513) skip wasted zero-padded
+     * iterations.  Always write k_eff back to the slot to restore prior patches. */
+    static const bool no_kpatch = lggpu_rt_env_str("LGGPU_F32_NO_KPATCH") != nullptr;
+    int64_t k_eff = kmax;
+    if (!no_kpatch) {
+        const int64_t k_want =
+            (kc >= 16 && kc < kmax) ? std::min<int64_t>(kmax, ((kc + 3) / 4) * 4) : kmax;
+        if (lggpu_blas_patch_fgemm32_kmax(img, slot, static_cast<uint32_t>(k_want))) {
+            k_eff = k_want;
+        }
+    }
+    const int64_t k_zero_end = std::min<int64_t>(kmax, k_eff + 8);
+
     const int64_t pad_rows = 64 * 16;
     const size_t a_bytes =
         static_cast<size_t>(rows_pad_a + pad_rows) * static_cast<size_t>(kmax) * 4u;
@@ -177,11 +191,11 @@ bool launch_fgemm32_tile_async(
     auto pack_b = [&](lggpu_bo* bo) {
         float* b_dst = static_cast<float*>(bo->cpu);
         lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
-        if (kmax > kc) {
+        if (k_zero_end > kc) {
             std::memset(
                 b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad_b),
                 0,
-                static_cast<size_t>(kmax - kc) * static_cast<size_t>(n_pad_b) * 4u);
+                static_cast<size_t>(k_zero_end - kc) * static_cast<size_t>(n_pad_b) * 4u);
         }
     };
     lggpu_bo* b_bo = nullptr;
@@ -206,11 +220,11 @@ bool launch_fgemm32_tile_async(
 
     float* a_dst = static_cast<float*>(g_f32.a[slot]->cpu);
     lggpu::rt::gemm::pack_fgemm32_a_k_major(a, m, rows_pad_a, kc, lda, a_dst);
-    if (kmax > kc) {
+    if (k_zero_end > kc) {
         std::memset(
             a_dst + static_cast<size_t>(kc) * static_cast<size_t>(rows_pad_a),
             0,
-            static_cast<size_t>(kmax - kc) * static_cast<size_t>(rows_pad_a) * 4u);
+            static_cast<size_t>(k_zero_end - kc) * static_cast<size_t>(rows_pad_a) * 4u);
     }
     const auto t3 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 

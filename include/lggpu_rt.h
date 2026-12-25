@@ -144,6 +144,7 @@ uint32_t lggpu_rt_kernel_vgpr(const lggpu_kernel_image* img);
 bool lggpu_rt_kernel_arg(const lggpu_kernel_image* img, uint32_t idx, lggpu_kernel_arg_desc* out);
 uint64_t lggpu_rt_kernel_prog_va(const lggpu_kernel_image* img, unsigned slot);
 void* lggpu_rt_kernel_code_cpu(const lggpu_kernel_image* img, unsigned slot);
+uint32_t lggpu_rt_kernel_code_bytes(const lggpu_kernel_image* img);
 
 /* ---- Dispatch & 8-slot Async Ring --------------------------------------- */
 int lggpu_rt_acquire(void);

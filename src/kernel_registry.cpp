@@ -175,6 +175,10 @@ void* lggpu_rt_kernel_code_cpu(const lggpu_kernel_image* img, unsigned slot) {
     return bo ? bo->cpu : nullptr;
 }
 
+uint32_t lggpu_rt_kernel_code_bytes(const lggpu_kernel_image* img) {
+    return img ? img->insn_bytes : 0;
+}
+
 bool lggpu_rt_kernel_build_kernarg(
     const lggpu_kernel_image* img,
     const uint64_t* args,

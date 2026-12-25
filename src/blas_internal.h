@@ -154,6 +154,30 @@ inline bool lggpu_blas_patch_ab_code(
     return lggpu_rt_image_patch_ab(code, 36u, a_va, b_va);
 }
 
+/* Patch the loop-bound immediate (k_eff - 9) inside SM-staged fgemm32 kernels.
+ * Matches the unique 5-word sequence surrounding v_cmp_imm_gt_u32 so repeated
+ * patches on the same ring slot are idempotent regardless of prior k_eff. */
+inline bool lggpu_blas_patch_fgemm32_kmax(
+    const lggpu_kernel_image* img,
+    unsigned slot,
+    uint32_t k_eff) {
+    if (!img || k_eff < 16u || (k_eff & 3u) != 0u || k_eff > 2048u) return false;
+    uint32_t* code = static_cast<uint32_t*>(lggpu_rt_kernel_code_cpu(img, slot));
+    const size_t words = static_cast<size_t>(lggpu_rt_kernel_code_bytes(img)) / 4u;
+    if (!code || words < 8u) return false;
+    for (size_t i = 1; i + 4 < words; ++i) {
+        if (code[i - 1] == 0x40320000u &&
+            code[i + 1] == 0x547000acu &&
+            code[i + 2] == 0x7d00007cu &&
+            code[i + 3] == 0x00000014u &&
+            code[i + 4] == 0xfffffd7cu) {
+            code[i] = k_eff - 9u;
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void lggpu_blas_init_launch_params(
     lggpu_launch_params* lp,
     const lggpu_kernel_image* img,
