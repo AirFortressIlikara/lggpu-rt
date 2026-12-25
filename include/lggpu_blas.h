@@ -425,6 +425,82 @@ bool lggpu_embedding_f32(
     int64_t dim);
 /* Fused GeGLU activation: dst[i] = GELU_tanh(gate[i]) * up[i]. */
 bool lggpu_geglu_f32(float* dst, const float* gate, const float* up, int64_t n);
+
+/* ---- Training Operators (Loss, Backward, Optimizer) --------------------- */
+/* Fused Cross-Entropy loss (+ optional gradient w.r.t. logits) for logits[rows, cols].
+ * Targets with value == ignore_index are skipped; mean is over valid rows. */
+bool lggpu_cross_entropy_f32(
+    float* out_loss,
+    float* grad_logits,
+    const float* logits,
+    const int32_t* targets,
+    int64_t rows,
+    int64_t cols,
+    int32_t ignore_index);
+/* SiLU backward: dx[i] = dy[i] * d/dx(silu(x[i])). */
+bool lggpu_silu_backward_f32(float* dx, const float* dy, const float* x, int64_t n);
+/* GELU (tanh approx) backward: dx[i] = dy[i] * d/dx(gelu_tanh(x[i])). */
+bool lggpu_gelu_backward_f32(float* dx, const float* dy, const float* x, int64_t n);
+/* RMSNorm backward: computes dx[rows, cols] and optionally accumulates dw[cols]. */
+bool lggpu_rmsnorm_backward_f32(
+    float* dx,
+    float* dw,
+    const float* dy,
+    const float* x,
+    const float* weight,
+    int64_t rows,
+    int64_t cols,
+    float eps);
+/* Fused AdamW step (in-place update of param, m, v with bias correction and decoupled weight decay). */
+bool lggpu_adamw_step_f32(
+    float* param,
+    float* m,
+    float* v,
+    const float* grad,
+    int64_t n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float weight_decay,
+    int64_t step);
+
+/* ---- Additional CV Operators -------------------------------------------- */
+/* NCHW bilinear resize (supports align_corners). */
+bool lggpu_resize_bilinear_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t h_out,
+    int64_t w_out,
+    bool align_corners);
+/* Specialized NCHW depthwise conv2d (groups == c, optional bias). */
+bool lggpu_depthwise_conv2d_f32(
+    float* dst,
+    const float* input,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w);
+/* NCHW Global Average Pool: [n, c, h, w] -> [n, c]. */
+bool lggpu_global_avgpool2d_f32(
+    float* dst,
+    const float* input,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w);
 /* General NCHW FP32 Conv2d (supports stride, pad, dilation, groups, optional bias). */
 bool lggpu_conv2d_f32(
     float* dst,
