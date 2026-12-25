@@ -80,6 +80,7 @@ inline int64_t pick_fgemm32_kmax(int64_t kc, bool allow_small_tiers = true) {
 inline constexpr int64_t kFgemm32PadFloats = 96;
 
 inline bool fgemm32_use_padded_kernel(int64_t m_pad, int64_t n_pad, int64_t kmax = 0) {
+    if (kmax > 0 && kmax < 512) return false;
     if ((m_pad % 2048) == 0 || (n_pad % 2048) == 0) return true;
     if (kmax >= 2048 && ((m_pad % 1024) == 0 || (n_pad % 1024) == 0)) return true;
     return kmax >= 1024 && ((m_pad % 1024) == 0 && (n_pad % 1024) == 0);
