@@ -113,6 +113,11 @@ void writeback_fgemm32_slot(unsigned slot, PendingFGemmTile* pending) {
     p.valid = false;
 }
 
+struct BPackCallback {
+    void (*fn)(void* ctx, float* dst, int64_t n_pad_b);
+    void* ctx;
+};
+
 bool launch_fgemm32_tile_async(
     unsigned slot,
     lggpu_rt_detail::AsyncRingGuard* ring,
@@ -131,7 +136,8 @@ bool launch_fgemm32_tile_async(
     float* c_dst,
     int64_t ldc,
     bool accumulate,
-    const float* bias_row = nullptr) {
+    const float* bias_row = nullptr,
+    const BPackCallback* b_pack_cb = nullptr) {
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t n_pad = ((nc + 63) / 64) * 64;
     const int64_t kmax = lggpu::rt::gemm::pick_fgemm32_kmax(kc);
@@ -192,7 +198,11 @@ bool launch_fgemm32_tile_async(
 
     auto pack_b = [&](lggpu_bo* bo) {
         float* b_dst = static_cast<float*>(bo->cpu);
-        lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
+        if (b_pack_cb && b_pack_cb->fn) {
+            b_pack_cb->fn(b_pack_cb->ctx, b_dst, n_pad_b);
+        } else {
+            lggpu::rt::gemm::pack_fgemm32_b(b, kc, nc, n_pad_b, ldb, b_trans_nk, b_dst);
+        }
         if (k_zero_end > kc) {
             std::memset(
                 b_dst + static_cast<size_t>(kc) * static_cast<size_t>(n_pad_b),
@@ -202,7 +212,7 @@ bool launch_fgemm32_tile_async(
     };
     lggpu_bo* b_bo = nullptr;
     const size_t b_cap = f32_bcache_cap_bytes();
-    if (b_cache_ok && b_cap > 0) {
+    if (!b_pack_cb && b_cache_ok && b_cap > 0) {
         ensure_f32_cache_hooks_locked();
         b_bo = g_f32.b_cache.get_or_insert(
             b_root, b_sub_elems, kc, nc, kmax, n_pad_b, ldb, b_trans_nk, b_cap,
@@ -433,9 +443,10 @@ bool run_fgemm32_core(
     float* c,
     int64_t ldc,
     bool b_cache_ok,
-    const float* bias = nullptr) {
+    const float* bias = nullptr,
+    const BPackCallback* b_pack_cb = nullptr) {
     if (m <= 0 || n <= 0 || k <= 0) return false;
-    if (lggpu_rt_env_i64("LGGPU_F32_128X128", 0, 0, 1, 0) != 0) {
+    if (!b_pack_cb && lggpu_rt_env_i64("LGGPU_F32_128X128", 0, 0, 1, 0) != 0) {
         int64_t nbr = 0, nbc = 0, nchunks = 0, log2nbc = 0;
         if (fgemm32_128x128_shape_ok(m, n, k, &nbr, &nbc, &nchunks, &log2nbc)) {
             if (!run_fgemm32_128x128_core(
@@ -471,7 +482,8 @@ bool run_fgemm32_core(
             const bool is_last_k = (k0 + kc >= k);
             if (!launch_fgemm32_tile_async(
                     slot, &ring, pending, m, nc, kc, a + k0, lda, b, b_sub, b + b_sub, ldb, b_trans_nk,
-                    b_cache_ok, c + n0, ldc, k0 > 0, (bias && is_last_k) ? (bias + n0) : nullptr)) {
+                    b_cache_ok, c + n0, ldc, k0 > 0, (bias && is_last_k) ? (bias + n0) : nullptr,
+                    b_pack_cb)) {
                 return false;
             }
             ++tile_idx;
@@ -702,78 +714,126 @@ bool lggpu_conv2d_gpu_f32(
             kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups);
     }
 
+    struct Im2ColCtx {
+        const float* input;
+        int64_t bi;
+        int64_t g;
+        int64_t c_in;
+        int64_t cin_per_g;
+        int64_t h_in;
+        int64_t w_in;
+        int64_t kh;
+        int64_t kw;
+        int64_t h_out;
+        int64_t w_out;
+        int64_t stride_h;
+        int64_t stride_w;
+        int64_t pad_h;
+        int64_t pad_w;
+        int64_t dil_h;
+        int64_t dil_w;
+        int64_t spatial;
+    };
+    auto im2col_into = [](void* raw_ctx, float* col_base, int64_t dst_stride) {
+        const auto& cx = *static_cast<const Im2ColCtx*>(raw_ctx);
+        const size_t tail_bytes = dst_stride > cx.spatial
+            ? static_cast<size_t>(dst_stride - cx.spatial) * sizeof(float)
+            : 0u;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (cx.cin_per_g >= 8)
+#endif
+        for (int64_t ic_l = 0; ic_l < cx.cin_per_g; ++ic_l) {
+            const int64_t ic = cx.g * cx.cin_per_g + ic_l;
+            const float* in_plane = cx.input + (cx.bi * cx.c_in + ic) * cx.h_in * cx.w_in;
+            for (int64_t r = 0; r < cx.kh; ++r) {
+                for (int64_t s = 0; s < cx.kw; ++s) {
+                    float* col_row = col_base +
+                        static_cast<size_t>((ic_l * cx.kh + r) * cx.kw + s) *
+                            static_cast<size_t>(dst_stride);
+                    for (int64_t oh = 0; oh < cx.h_out; ++oh) {
+                        const int64_t ih = oh * cx.stride_h - cx.pad_h + r * cx.dil_h;
+                        float* dst_row = col_row + oh * cx.w_out;
+                        if (ih < 0 || ih >= cx.h_in) {
+                            std::memset(dst_row, 0, static_cast<size_t>(cx.w_out) * sizeof(float));
+                            continue;
+                        }
+                        const float* in_row = in_plane + ih * cx.w_in;
+                        if (cx.stride_w == 1 && cx.dil_w == 1) {
+                            const int64_t ow_start = std::max<int64_t>(0, cx.pad_w - s);
+                            const int64_t ow_end = std::min<int64_t>(cx.w_out, cx.w_in + cx.pad_w - s);
+                            if (ow_start > 0) {
+                                std::memset(dst_row, 0, static_cast<size_t>(ow_start) * sizeof(float));
+                            }
+                            if (ow_end > ow_start) {
+                                std::memcpy(
+                                    dst_row + ow_start,
+                                    in_row + (ow_start + s - cx.pad_w),
+                                    static_cast<size_t>(ow_end - ow_start) * sizeof(float));
+                            }
+                            if (ow_end < cx.w_out) {
+                                std::memset(
+                                    dst_row + ow_end, 0,
+                                    static_cast<size_t>(cx.w_out - ow_end) * sizeof(float));
+                            }
+                        } else {
+                            for (int64_t ow = 0; ow < cx.w_out; ++ow) {
+                                const int64_t iw = ow * cx.stride_w - cx.pad_w + s * cx.dil_w;
+                                dst_row[ow] = (iw >= 0 && iw < cx.w_in) ? in_row[iw] : 0.0f;
+                            }
+                        }
+                    }
+                    if (tail_bytes > 0) {
+                        std::memset(col_row + cx.spatial, 0, tail_bytes);
+                    }
+                }
+            }
+        }
+    };
+
+    const int64_t m_pad_g = ((cout_per_g + 63) / 64) * 64;
+    const int64_t row_blocks_g = m_pad_g / 64;
+    const int64_t n_tile_max_g =
+        row_blocks_g > 0 ? std::max<int64_t>(1, 1024 / row_blocks_g) * 64 : 0;
+    const bool direct_im2col_b =
+        !is_1x1_direct && k_gemm <= 2048 && row_blocks_g <= 1024 && spatial <= n_tile_max_g &&
+        lggpu_rt_init() == 0;
+
     thread_local std::vector<float> col_buf;
-    if (!is_1x1_direct) {
+    if (!is_1x1_direct && !direct_im2col_b) {
         col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(spatial));
     }
     for (int64_t bi = 0; bi < n; ++bi) {
         for (int64_t g = 0; g < groups; ++g) {
-            const float* col_ptr = nullptr;
-            if (is_1x1_direct) {
-                // Zero-copy fast path for 1x1 stride-1 unpadded pointwise conv.
-                col_ptr = input + (bi * c_in + g * cin_per_g) * spatial;
-            } else {
-                // im2col: [k_gemm, spatial]
-                // Capture col_base on the calling thread: col_buf is thread_local,
-                // so OpenMP worker threads would otherwise see an empty vector.
-                float* const col_base = col_buf.data();
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (cin_per_g >= 8)
-#endif
-                for (int64_t ic_l = 0; ic_l < cin_per_g; ++ic_l) {
-                    const int64_t ic = g * cin_per_g + ic_l;
-                    const float* in_plane = input + (bi * c_in + ic) * h_in * w_in;
-                    for (int64_t r = 0; r < kh; ++r) {
-                        for (int64_t s = 0; s < kw; ++s) {
-                            float* col_row = col_base +
-                                static_cast<size_t>((ic_l * kh + r) * kw + s) *
-                                    static_cast<size_t>(spatial);
-                            for (int64_t oh = 0; oh < h_out; ++oh) {
-                                const int64_t ih = oh * stride_h - pad_h + r * dil_h;
-                                float* dst_row = col_row + oh * w_out;
-                                if (ih < 0 || ih >= h_in) {
-                                    std::memset(dst_row, 0, static_cast<size_t>(w_out) * sizeof(float));
-                                    continue;
-                                }
-                                const float* in_row = in_plane + ih * w_in;
-                                if (stride_w == 1 && dil_w == 1) {
-                                    const int64_t ow_start = std::max<int64_t>(0, pad_w - s);
-                                    const int64_t ow_end = std::min<int64_t>(w_out, w_in + pad_w - s);
-                                    if (ow_start > 0) {
-                                        std::memset(dst_row, 0, static_cast<size_t>(ow_start) * sizeof(float));
-                                    }
-                                    if (ow_end > ow_start) {
-                                        std::memcpy(
-                                            dst_row + ow_start,
-                                            in_row + (ow_start + s - pad_w),
-                                            static_cast<size_t>(ow_end - ow_start) * sizeof(float));
-                                    }
-                                    if (ow_end < w_out) {
-                                        std::memset(
-                                            dst_row + ow_end, 0,
-                                            static_cast<size_t>(w_out - ow_end) * sizeof(float));
-                                    }
-                                } else {
-                                    for (int64_t ow = 0; ow < w_out; ++ow) {
-                                        const int64_t iw = ow * stride_w - pad_w + s * dil_w;
-                                        dst_row[ow] = (iw >= 0 && iw < w_in) ? in_row[iw] : 0.0f;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                col_ptr = col_buf.data();
-            }
             const float* w_g = weight + g * cout_per_g * k_gemm;
             float* out_g = dst + (bi * c_out + g * cout_per_g) * spatial;
             const float* b_g = bias ? (bias + g * cout_per_g) : nullptr;
-            if (!lggpu_gemm_f32_ex(
+            bool ok = false;
+            if (direct_im2col_b) {
+                Im2ColCtx cx{input, bi, g, c_in, cin_per_g, h_in, w_in, kh, kw, h_out, w_out,
+                             stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, spatial};
+                BPackCallback cb{im2col_into, &cx};
+                ok = run_fgemm32_core(
+                    cout_per_g, spatial, k_gemm, w_g, k_gemm, nullptr, 0, false,
+                    out_g, spatial, false, nullptr, &cb);
+            } else {
+                const float* col_ptr = nullptr;
+                if (is_1x1_direct) {
+                    // Zero-copy fast path for 1x1 stride-1 unpadded pointwise conv.
+                    col_ptr = input + (bi * c_in + g * cin_per_g) * spatial;
+                } else {
+                    Im2ColCtx cx{input, bi, g, c_in, cin_per_g, h_in, w_in, kh, kw, h_out, w_out,
+                                 stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, spatial};
+                    im2col_into(&cx, col_buf.data(), spatial);
+                    col_ptr = col_buf.data();
+                }
+                ok = lggpu_gemm_f32_ex(
                     cout_per_g, spatial, k_gemm, 1.0f,
                     w_g, k_gemm, false,
                     col_ptr, spatial, false,
                     0.0f, nullptr, 0, false,
-                    out_g, spatial, nullptr, false)) {
+                    out_g, spatial, nullptr, false);
+            }
+            if (!ok) {
                 return lggpu_conv2d_f32(
                     dst, input, weight, bias, n, c_in, h_in, w_in, c_out,
                     kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups);
