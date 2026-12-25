@@ -381,4 +381,419 @@ bool lggpu_global_avgpool2d_f32(
     return true;
 }
 
+bool lggpu_layernorm_backward_f32(
+    float* dx,
+    float* dw,
+    float* db,
+    const float* dy,
+    const float* x,
+    const float* weight,
+    int64_t rows,
+    int64_t cols,
+    float eps) {
+    if (!dx || !dy || !x || rows <= 0 || cols <= 0) return false;
+    const float inv_cols = 1.0f / static_cast<float>(cols);
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* xr = x + r * cols;
+        const float* dyr = dy + r * cols;
+        float* dxr = dx + r * cols;
+
+        const float mean = tv_sum_f32(xr, cols) * inv_cols;
+        double var_acc = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const float d = xr[c] - mean;
+            var_acc += static_cast<double>(d) * static_cast<double>(d);
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(var_acc * static_cast<double>(inv_cols)) + eps);
+
+        double sum_dxh = 0.0;
+        double sum_dxh_xh = 0.0;
+        for (int64_t c = 0; c < cols; ++c) {
+            const float xh = (xr[c] - mean) * inv;
+            const float w = weight ? weight[c] : 1.0f;
+            const float dxh = dyr[c] * w;
+            sum_dxh += static_cast<double>(dxh);
+            sum_dxh_xh += static_cast<double>(dxh) * static_cast<double>(xh);
+            if (dw) dw[c] += dyr[c] * xh;
+            if (db) db[c] += dyr[c];
+        }
+        const float mean_dxh = static_cast<float>(sum_dxh * static_cast<double>(inv_cols));
+        const float mean_dxh_xh = static_cast<float>(sum_dxh_xh * static_cast<double>(inv_cols));
+        for (int64_t c = 0; c < cols; ++c) {
+            const float xh = (xr[c] - mean) * inv;
+            const float w = weight ? weight[c] : 1.0f;
+            dxr[c] = inv * (dyr[c] * w - mean_dxh - xh * mean_dxh_xh);
+        }
+    }
+    return true;
+}
+
+bool lggpu_softmax_backward_f32(
+    float* dx,
+    const float* dy,
+    const float* y,
+    int64_t rows,
+    int64_t cols) {
+    if (!dx || !dy || !y || rows <= 0 || cols <= 0) return false;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (rows * cols >= 4096)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* dyr = dy + r * cols;
+        const float* yr = y + r * cols;
+        float* dxr = dx + r * cols;
+        const float dot = tv_dot_f32(dyr, yr, cols);
+        for (int64_t c = 0; c < cols; ++c) {
+            dxr[c] = yr[c] * (dyr[c] - dot);
+        }
+    }
+    return true;
+}
+
+bool lggpu_swiglu_backward_f32(
+    float* dgate,
+    float* dup,
+    const float* dy,
+    const float* gate,
+    const float* up,
+    int64_t n) {
+    if (!dgate || !dup || !dy || !gate || !up || n < 0) return false;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        const float g = gate[i];
+        const float u = up[i];
+        const float dyi = dy[i];
+        const float sig = 1.0f / (1.0f + std::exp(-g));
+        const float silu_g = g * sig;
+        const float dsilu_g = sig * (1.0f + g * (1.0f - sig));
+        dup[i] = dyi * silu_g;
+        dgate[i] = dyi * u * dsilu_g;
+    }
+    return true;
+}
+
+bool lggpu_geglu_backward_f32(
+    float* dgate,
+    float* dup,
+    const float* dy,
+    const float* gate,
+    const float* up,
+    int64_t n) {
+    if (!dgate || !dup || !dy || !gate || !up || n < 0) return false;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kC = 0.044715f;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        const float g = gate[i];
+        const float g2 = g * g;
+        const float u = kSqrt2OverPi * (g + kC * g2 * g);
+        const float t = std::tanh(u);
+        const float du = kSqrt2OverPi * (1.0f + 3.0f * kC * g2);
+        const float gelu_g = 0.5f * g * (1.0f + t);
+        const float dgelu_g = 0.5f * (1.0f + t) + 0.5f * g * (1.0f - t * t) * du;
+        const float dyi = dy[i];
+        dup[i] = dyi * gelu_g;
+        dgate[i] = dyi * up[i] * dgelu_g;
+    }
+    return true;
+}
+
+bool lggpu_embedding_backward_f32(
+    float* dtable,
+    const float* dy,
+    const int32_t* ids,
+    int64_t seq_len,
+    int64_t vocab,
+    int64_t dim) {
+    if (!dtable || !dy || !ids || seq_len < 0 || vocab <= 0 || dim <= 0) return false;
+    for (int64_t t = 0; t < seq_len; ++t) {
+        if (ids[t] < 0 || ids[t] >= vocab) return false;
+    }
+    for (int64_t t = 0; t < seq_len; ++t) {
+        float* dst = dtable + static_cast<int64_t>(ids[t]) * dim;
+        const float* src = dy + t * dim;
+        int64_t d = 0;
+#if defined(__loongarch_sx)
+        for (; d + 4 <= dim; d += 4) {
+            __m128 vdst = reinterpret_cast<__m128>(__lsx_vld(dst + d, 0));
+            __m128 vsrc = reinterpret_cast<__m128>(__lsx_vld(src + d, 0));
+            __lsx_vst(__lsx_vfadd_s(vdst, vsrc), dst + d, 0);
+        }
+#endif
+        for (; d < dim; ++d) dst[d] += src[d];
+    }
+    return true;
+}
+
+bool lggpu_sgd_step_f32(
+    float* param,
+    float* momentum_buf,
+    const float* grad,
+    int64_t n,
+    float lr,
+    float momentum,
+    float dampening,
+    float weight_decay,
+    bool nesterov) {
+    if (!param || !grad || n < 0) return false;
+    if (nesterov && (momentum <= 0.0f || dampening != 0.0f)) return false;
+    if (momentum != 0.0f && !momentum_buf) return false;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        float g = grad[i];
+        if (weight_decay != 0.0f) g += weight_decay * param[i];
+        if (momentum != 0.0f) {
+            const float buf = momentum * momentum_buf[i] + (1.0f - dampening) * g;
+            momentum_buf[i] = buf;
+            g = nesterov ? (g + momentum * buf) : buf;
+        }
+        param[i] -= lr * g;
+    }
+    return true;
+}
+
+bool lggpu_resize_nearest_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t h_out,
+    int64_t w_out) {
+    if (!dst || !src) return false;
+    if (n <= 0 || c <= 0 || h_in <= 0 || w_in <= 0 || h_out <= 0 || w_out <= 0) return false;
+    const float scale_h = static_cast<float>(h_in) / static_cast<float>(h_out);
+    const float scale_w = static_cast<float>(w_in) / static_cast<float>(w_out);
+    std::vector<int64_t> ix_tab(static_cast<size_t>(w_out));
+    for (int64_t ox = 0; ox < w_out; ++ox) {
+        int64_t ix = static_cast<int64_t>(std::floor(static_cast<float>(ox) * scale_w));
+        if (ix >= w_in) ix = w_in - 1;
+        ix_tab[static_cast<size_t>(ox)] = ix;
+    }
+    const int64_t nc = n * c;
+    const int64_t in_plane = h_in * w_in;
+    const int64_t out_plane = h_out * w_out;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (nc * out_plane >= 16384)
+#endif
+    for (int64_t p = 0; p < nc; ++p) {
+        const float* sp = src + p * in_plane;
+        float* dp = dst + p * out_plane;
+        for (int64_t oy = 0; oy < h_out; ++oy) {
+            int64_t iy = static_cast<int64_t>(std::floor(static_cast<float>(oy) * scale_h));
+            if (iy >= h_in) iy = h_in - 1;
+            const float* srow = sp + iy * w_in;
+            float* drow = dp + oy * w_out;
+            for (int64_t ox = 0; ox < w_out; ++ox) {
+                drow[ox] = srow[ix_tab[static_cast<size_t>(ox)]];
+            }
+        }
+    }
+    return true;
+}
+
+bool lggpu_transpose_nchw_nhwc_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w) {
+    if (!dst || !src || n <= 0 || c <= 0 || h <= 0 || w <= 0) return false;
+    const int64_t hw = h * w;
+    const int64_t chw = c * hw;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n * chw >= 16384)
+#endif
+    for (int64_t bi = 0; bi < n; ++bi) {
+        const float* sb = src + bi * chw;
+        float* db = dst + bi * chw;
+        for (int64_t s = 0; s < hw; ++s) {
+            float* ds = db + s * c;
+            for (int64_t ch = 0; ch < c; ++ch) {
+                ds[ch] = sb[ch * hw + s];
+            }
+        }
+    }
+    return true;
+}
+
+bool lggpu_transpose_nhwc_nchw_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w) {
+    if (!dst || !src || n <= 0 || c <= 0 || h <= 0 || w <= 0) return false;
+    const int64_t hw = h * w;
+    const int64_t chw = c * hw;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n * chw >= 16384)
+#endif
+    for (int64_t bi = 0; bi < n; ++bi) {
+        const float* sb = src + bi * chw;
+        float* db = dst + bi * chw;
+        for (int64_t ch = 0; ch < c; ++ch) {
+            float* dc = db + ch * hw;
+            for (int64_t s = 0; s < hw; ++s) {
+                dc[s] = sb[s * c + ch];
+            }
+        }
+    }
+    return true;
+}
+
+bool lggpu_im2col_f32(
+    float* col,
+    const float* im,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w) {
+    if (!col || !im || c <= 0 || h <= 0 || w <= 0 || kh <= 0 || kw <= 0) return false;
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0 || dil_h <= 0 || dil_w <= 0) return false;
+    const int64_t eff_kh = (kh - 1) * dil_h + 1;
+    const int64_t eff_kw = (kw - 1) * dil_w + 1;
+    const int64_t h_out = (h + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (w + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) return false;
+
+    const int64_t col_channels = c * kh * kw;
+    const int64_t out_hw = h_out * w_out;
+    const int64_t in_hw = h * w;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (col_channels * out_hw >= 16384)
+#endif
+    for (int64_t cc = 0; cc < col_channels; ++cc) {
+        const int64_t kw_i = cc % kw;
+        const int64_t kh_i = (cc / kw) % kh;
+        const int64_t ch = cc / (kh * kw);
+        const float* src_ch = im + ch * in_hw;
+        float* dst_row = col + cc * out_hw;
+        for (int64_t oh = 0; oh < h_out; ++oh) {
+            const int64_t ih = oh * stride_h - pad_h + kh_i * dil_h;
+            float* drow = dst_row + oh * w_out;
+            if (ih < 0 || ih >= h) {
+                std::memset(drow, 0, static_cast<size_t>(w_out) * sizeof(float));
+                continue;
+            }
+            const float* srow = src_ch + ih * w;
+            for (int64_t ow = 0; ow < w_out; ++ow) {
+                const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
+                drow[ow] = (iw >= 0 && iw < w) ? srow[iw] : 0.0f;
+            }
+        }
+    }
+    return true;
+}
+
+bool lggpu_col2im_f32(
+    float* im,
+    const float* col,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w) {
+    if (!im || !col || c <= 0 || h <= 0 || w <= 0 || kh <= 0 || kw <= 0) return false;
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0 || dil_h <= 0 || dil_w <= 0) return false;
+    const int64_t eff_kh = (kh - 1) * dil_h + 1;
+    const int64_t eff_kw = (kw - 1) * dil_w + 1;
+    const int64_t h_out = (h + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (w + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) return false;
+
+    const int64_t out_hw = h_out * w_out;
+    const int64_t in_hw = h * w;
+    std::memset(im, 0, static_cast<size_t>(c * in_hw) * sizeof(float));
+    for (int64_t ch = 0; ch < c; ++ch) {
+        float* dst_ch = im + ch * in_hw;
+        for (int64_t kh_i = 0; kh_i < kh; ++kh_i) {
+            for (int64_t kw_i = 0; kw_i < kw; ++kw_i) {
+                const int64_t cc = (ch * kh + kh_i) * kw + kw_i;
+                const float* src_row = col + cc * out_hw;
+                for (int64_t oh = 0; oh < h_out; ++oh) {
+                    const int64_t ih = oh * stride_h - pad_h + kh_i * dil_h;
+                    if (ih < 0 || ih >= h) continue;
+                    float* drow = dst_ch + ih * w;
+                    const float* srow = src_row + oh * w_out;
+                    for (int64_t ow = 0; ow < w_out; ++ow) {
+                        const int64_t iw = ow * stride_w - pad_w + kw_i * dil_w;
+                        if (iw >= 0 && iw < w) drow[iw] += srow[ow];
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool lggpu_groupnorm_f32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t num_groups,
+    float eps) {
+    if (!dst || !src || n <= 0 || c <= 0 || h <= 0 || w <= 0 || num_groups <= 0) return false;
+    if ((c % num_groups) != 0) return false;
+    const int64_t cpg = c / num_groups;
+    const int64_t spatial = h * w;
+    const int64_t group_size = cpg * spatial;
+    const float inv_g = 1.0f / static_cast<float>(group_size);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n * c * spatial >= 16384)
+#endif
+    for (int64_t ng = 0; ng < n * num_groups; ++ng) {
+        const int64_t bi = ng / num_groups;
+        const int64_t g = ng % num_groups;
+        const int64_t c0 = g * cpg;
+        const float* sbase = src + (bi * c + c0) * spatial;
+        float* dbase = dst + (bi * c + c0) * spatial;
+        const float mean = tv_sum_f32(sbase, group_size) * inv_g;
+        double var_acc = 0.0;
+        for (int64_t i = 0; i < group_size; ++i) {
+            const float d = sbase[i] - mean;
+            var_acc += static_cast<double>(d) * static_cast<double>(d);
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(var_acc * static_cast<double>(inv_g)) + eps);
+        for (int64_t ci = 0; ci < cpg; ++ci) {
+            const int64_t ch = c0 + ci;
+            const float scale = weight ? (weight[ch] * inv) : inv;
+            const float shift = (bias ? bias[ch] : 0.0f) - mean * scale;
+            const float* sc = sbase + ci * spatial;
+            float* dc = dbase + ci * spatial;
+            for (int64_t s = 0; s < spatial; ++s) {
+                dc[s] = sc[s] * scale + shift;
+            }
+        }
+    }
+    return true;
+}
+
 } // extern "C"

@@ -125,6 +125,137 @@ void test_cv_ops() {
     check(std::abs(gap[0] - 2.5f) < 1e-6f && std::abs(gap[1] - 25.0f) < 1e-6f, "gap vals");
 }
 
+void test_more_training_ops() {
+    // 1. LayerNorm backward finite difference
+    const int64_t R = 2, C = 8;
+    std::vector<float> x(R * C), dy(R * C), w(C), dx(R * C, 0.0f), dw(C, 0.0f), db(C, 0.0f);
+    for (int64_t i = 0; i < R * C; ++i) {
+        x[i] = 0.5f * std::sin(0.37f * float(i + 1));
+        dy[i] = 0.4f * std::cos(0.29f * float(i + 1));
+    }
+    for (int64_t i = 0; i < C; ++i) w[i] = 0.8f + 0.05f * float(i);
+    check(lggpu_layernorm_backward_f32(dx.data(), dw.data(), db.data(), dy.data(), x.data(), w.data(), R, C, 1e-5f),
+          "layernorm_bwd ok");
+    const float eps = 1e-3f;
+    std::vector<float> xp = x, xm = x, yp(R * C), ym(R * C);
+    xp[2] += eps;
+    xm[2] -= eps;
+    lggpu_layernorm_f32(yp.data(), xp.data(), w.data(), nullptr, R, C, 1e-5f);
+    lggpu_layernorm_f32(ym.data(), xm.data(), w.data(), nullptr, R, C, 1e-5f);
+    double fd = 0.0;
+    for (int64_t i = 0; i < R * C; ++i) fd += double(dy[i]) * double(yp[i] - ym[i]) / (2.0 * eps);
+    check(std::abs(double(dx[2]) - fd) < 2e-3, "layernorm_bwd dx fd");
+    // db[0] should equal dy[0] + dy[C]
+    check(std::abs(db[0] - (dy[0] + dy[C])) < 1e-5f, "layernorm_bwd db");
+
+    // 2. Softmax backward finite difference
+    const int64_t SR = 2, SC = 5;
+    std::vector<float> sx(SR * SC), sy(SR * SC), sdy(SR * SC), sdx(SR * SC);
+    for (int64_t i = 0; i < SR * SC; ++i) {
+        sx[i] = 0.3f * std::sin(0.5f * float(i + 1));
+        sdy[i] = 0.7f * std::cos(0.4f * float(i + 2));
+    }
+    lggpu_softmax_f32(sy.data(), sx.data(), SR, SC);
+    check(lggpu_softmax_backward_f32(sdx.data(), sdy.data(), sy.data(), SR, SC), "softmax_bwd ok");
+    std::vector<float> sxp = sx, sxm = sx, syp(SR * SC), sym(SR * SC);
+    sxp[1] += eps;
+    sxm[1] -= eps;
+    lggpu_softmax_f32(syp.data(), sxp.data(), SR, SC);
+    lggpu_softmax_f32(sym.data(), sxm.data(), SR, SC);
+    double sfd = 0.0;
+    for (int64_t i = 0; i < SR * SC; ++i) sfd += double(sdy[i]) * double(syp[i] - sym[i]) / (2.0 * eps);
+    check(std::abs(double(sdx[1]) - sfd) < 2e-3, "softmax_bwd fd");
+
+    // 3. SwiGLU & GeGLU backward finite difference
+    const int64_t GN = 4;
+    const float gate[GN] = {-1.2f, -0.3f, 0.5f, 1.4f};
+    const float up[GN] = {0.7f, -0.8f, 1.1f, -0.4f};
+    const float gdy[GN] = {1.0f, -0.6f, 0.9f, 0.3f};
+    float dg_s[GN]{}, du_s[GN]{}, dg_g[GN]{}, du_g[GN]{};
+    check(lggpu_swiglu_backward_f32(dg_s, du_s, gdy, gate, up, GN), "swiglu_bwd ok");
+    check(lggpu_geglu_backward_f32(dg_g, du_g, gdy, gate, up, GN), "geglu_bwd ok");
+    for (int64_t i = 0; i < GN; ++i) {
+        float gp = gate[i] + eps, gm = gate[i] - eps;
+        float yp_s = 0, ym_s = 0, yp_g = 0, ym_g = 0;
+        lggpu_swiglu_f32(&yp_s, &gp, &up[i], 1);
+        lggpu_swiglu_f32(&ym_s, &gm, &up[i], 1);
+        lggpu_geglu_f32(&yp_g, &gp, &up[i], 1);
+        lggpu_geglu_f32(&ym_g, &gm, &up[i], 1);
+        check(std::abs(dg_s[i] - gdy[i] * (yp_s - ym_s) / (2.0f * eps)) < 2e-3f, "swiglu_bwd dgate fd");
+        check(std::abs(dg_g[i] - gdy[i] * (yp_g - ym_g) / (2.0f * eps)) < 2e-3f, "geglu_bwd dgate fd");
+    }
+
+    // 4. Embedding backward (duplicate index accumulates)
+    const int64_t V = 4, D = 6, T = 3;
+    std::vector<float> dtable(V * D, 0.0f), edy(T * D, 1.0f);
+    for (int64_t i = 0; i < D; ++i) {
+        edy[0 * D + i] = float(i + 1);
+        edy[1 * D + i] = 10.0f;
+        edy[2 * D + i] = float(i + 2);
+    }
+    const int32_t ids[T] = {2, 0, 2};
+    check(lggpu_embedding_backward_f32(dtable.data(), edy.data(), ids, T, V, D), "embed_bwd ok");
+    check(std::abs(dtable[2 * D + 0] - 3.0f) < 1e-6f && std::abs(dtable[0 * D + 3] - 10.0f) < 1e-6f,
+          "embed_bwd accum");
+    const int32_t bad_ids[1] = {4};
+    check(!lggpu_embedding_backward_f32(dtable.data(), edy.data(), bad_ids, 1, V, D), "embed_bwd oob rejected");
+
+    // 5. SGD step (with momentum, weight decay, and nesterov)
+    float p[2] = {1.0f, -2.0f}, buf[2] = {0.5f, -0.5f};
+    const float g[2] = {0.2f, 0.4f};
+    check(lggpu_sgd_step_f32(p, buf, g, 2, 0.1f, 0.9f, 0.0f, 0.01f, true), "sgd nesterov ok");
+    const float g0 = 0.2f + 0.01f * 1.0f;
+    const float b0 = 0.9f * 0.5f + g0;
+    const float exp_p0 = 1.0f - 0.1f * (g0 + 0.9f * b0);
+    check(std::abs(p[0] - exp_p0) < 1e-5f, "sgd nesterov p0");
+    check(!lggpu_sgd_step_f32(p, nullptr, g, 2, 0.1f, 0.9f, 0.0f, 0.0f, false), "sgd missing buf rejected");
+}
+
+void test_more_cv_ops() {
+    // 1. Nearest resize 2x2 -> 4x4
+    const float src[4] = {1, 2, 3, 4};
+    float dst[16]{};
+    check(lggpu_resize_nearest_f32(dst, src, 1, 1, 2, 2, 4, 4), "resize_nearest ok");
+    check(dst[0] == 1 && dst[1] == 1 && dst[2] == 2 && dst[8] == 3 && dst[15] == 4, "resize_nearest vals");
+
+    // 2. NCHW <-> NHWC round-trip
+    const int64_t N = 2, C = 3, H = 4, W = 5;
+    std::vector<float> a(N * C * H * W), nhwc(N * C * H * W), back(N * C * H * W);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = float(i);
+    check(lggpu_transpose_nchw_nhwc_f32(nhwc.data(), a.data(), N, C, H, W), "nchw->nhwc ok");
+    check(lggpu_transpose_nhwc_nchw_f32(back.data(), nhwc.data(), N, C, H, W), "nhwc->nchw ok");
+    check(back == a, "nchw<->nhwc roundtrip");
+    check(nhwc[0 * C + 1] == a[1 * H * W + 0], "nchw->nhwc layout");
+
+    // 3. im2col & col2im adjoint identity: <im2col(x), y> == <x, col2im(y)>
+    const int64_t IC = 2, IH = 5, IW = 5, KH = 3, KW = 3;
+    const int64_t OH = 5, OW = 5;
+    std::vector<float> im(IC * IH * IW), col(IC * KH * KW * OH * OW), col_y(col.size()), im_out(im.size());
+    for (size_t i = 0; i < im.size(); ++i) im[i] = std::sin(0.23f * float(i + 1));
+    for (size_t i = 0; i < col_y.size(); ++i) col_y[i] = std::cos(0.19f * float(i + 1));
+    check(lggpu_im2col_f32(col.data(), im.data(), IC, IH, IW, KH, KW, 1, 1, 1, 1, 1, 1), "im2col ok");
+    check(lggpu_col2im_f32(im_out.data(), col_y.data(), IC, IH, IW, KH, KW, 1, 1, 1, 1, 1, 1), "col2im ok");
+    double lhs = 0.0, rhs = 0.0;
+    for (size_t i = 0; i < col.size(); ++i) lhs += double(col[i]) * double(col_y[i]);
+    for (size_t i = 0; i < im.size(); ++i) rhs += double(im[i]) * double(im_out[i]);
+    check(std::abs(lhs - rhs) < 1e-4, "im2col/col2im adjoint");
+
+    // 4. GroupNorm zero-mean unit-var per group
+    const int64_t GN = 2, GC = 4, GH = 2, GW = 3, G = 2;
+    std::vector<float> gx(GN * GC * GH * GW), gy(gx.size());
+    for (size_t i = 0; i < gx.size(); ++i) gx[i] = float(i) * 0.3f - 2.0f;
+    check(lggpu_groupnorm_f32(gy.data(), gx.data(), nullptr, nullptr, GN, GC, GH, GW, G, 1e-5f), "groupnorm ok");
+    const int64_t gsz = (GC / G) * GH * GW;
+    double mean = 0.0, var = 0.0;
+    for (int64_t i = 0; i < gsz; ++i) mean += gy[i];
+    mean /= double(gsz);
+    for (int64_t i = 0; i < gsz; ++i) var += (gy[i] - mean) * (gy[i] - mean);
+    var /= double(gsz);
+    check(std::abs(mean) < 1e-5 && std::abs(var - 1.0) < 1e-3, "groupnorm stats");
+    check(!lggpu_groupnorm_f32(gy.data(), gx.data(), nullptr, nullptr, GN, GC, GH, GW, 3, 1e-5f),
+          "groupnorm bad groups rejected");
+}
+
 } // namespace
 
 int main() {
@@ -133,6 +264,8 @@ int main() {
     test_rmsnorm_backward();
     test_adamw();
     test_cv_ops();
+    test_more_training_ops();
+    test_more_cv_ops();
     if (g_failures > 0) {
         std::fprintf(stderr, "lggpu_train_cv_test: %d failure(s)\n", g_failures);
         return 1;

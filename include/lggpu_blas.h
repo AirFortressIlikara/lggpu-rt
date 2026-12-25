@@ -464,8 +464,129 @@ bool lggpu_adamw_step_f32(
     float eps,
     float weight_decay,
     int64_t step);
+/* LayerNorm backward: computes dx[rows, cols] and optionally accumulates dw[cols], db[cols]. */
+bool lggpu_layernorm_backward_f32(
+    float* dx,
+    float* dw,
+    float* db,
+    const float* dy,
+    const float* x,
+    const float* weight,
+    int64_t rows,
+    int64_t cols,
+    float eps);
+/* Softmax backward (takes forward softmax output y[rows, cols]). */
+bool lggpu_softmax_backward_f32(
+    float* dx,
+    const float* dy,
+    const float* y,
+    int64_t rows,
+    int64_t cols);
+/* SwiGLU backward: forward y = silu(gate) * up. */
+bool lggpu_swiglu_backward_f32(
+    float* dgate,
+    float* dup,
+    const float* dy,
+    const float* gate,
+    const float* up,
+    int64_t n);
+/* GeGLU backward: forward y = gelu_tanh(gate) * up. */
+bool lggpu_geglu_backward_f32(
+    float* dgate,
+    float* dup,
+    const float* dy,
+    const float* gate,
+    const float* up,
+    int64_t n);
+/* Embedding backward: accumulates dy[seq_len, dim] into dtable[vocab, dim] at indices ids[seq_len]. */
+bool lggpu_embedding_backward_f32(
+    float* dtable,
+    const float* dy,
+    const int32_t* ids,
+    int64_t seq_len,
+    int64_t vocab,
+    int64_t dim);
+/* SGD step (matches torch.optim.SGD with optional momentum, dampening, weight decay, nesterov). */
+bool lggpu_sgd_step_f32(
+    float* param,
+    float* momentum_buf,
+    const float* grad,
+    int64_t n,
+    float lr,
+    float momentum,
+    float dampening,
+    float weight_decay,
+    bool nesterov);
 
 /* ---- Additional CV Operators -------------------------------------------- */
+/* NCHW nearest-neighbor resize. */
+bool lggpu_resize_nearest_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t h_out,
+    int64_t w_out);
+/* NCHW -> NHWC layout transpose. */
+bool lggpu_transpose_nchw_nhwc_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w);
+/* NHWC -> NCHW layout transpose. */
+bool lggpu_transpose_nhwc_nchw_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w);
+/* Single-image CHW -> [c*kh*kw, h_out*w_out] im2col. */
+bool lggpu_im2col_f32(
+    float* col,
+    const float* im,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
+/* Single-image [c*kh*kw, h_out*w_out] -> CHW col2im (zeroes im then scatter-adds). */
+bool lggpu_col2im_f32(
+    float* im,
+    const float* col,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
+/* NCHW GroupNorm: optional weight[c] and bias[c] (nullable). Requires c % num_groups == 0. */
+bool lggpu_groupnorm_f32(
+    float* dst,
+    const float* src,
+    const float* weight,
+    const float* bias,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t num_groups,
+    float eps);
 /* NCHW bilinear resize (supports align_corners). */
 bool lggpu_resize_bilinear_f32(
     float* dst,
