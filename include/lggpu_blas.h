@@ -312,6 +312,63 @@ bool lggpu_rope_f32(
     int64_t head_dim,
     int64_t rope_dim,
     float freq_base);
+/* In-place interleaved RoPE (pairs (x[2i], x[2i+1])) for [n_heads, head_dim] at `pos`. */
+bool lggpu_rope_interleaved_f32(
+    float* x,
+    int64_t pos,
+    int64_t n_heads,
+    int64_t head_dim,
+    int64_t rope_dim,
+    float freq_base);
+/* Scaled Dot-Product Attention (online softmax, GQA/MQA, optional causal/additive mask).
+ * Layout: Q[batch, n_q_heads, q_len, head_dim], K/V[batch, n_kv_heads, kv_len, head_dim],
+ *         out[batch, n_q_heads, q_len, head_dim].
+ * mask (nullable): additive float mask of shape [q_len, kv_len] broadcast over batch/head.
+ * scale <= 0.0f defaults to 1 / sqrt(head_dim).
+ * causal uses lower-right alignment: mask out k_pos > (kv_len - q_len) + q_pos. */
+bool lggpu_sdpa_f32(
+    float* out,
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* mask,
+    int64_t batch,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t head_dim,
+    float scale,
+    bool causal);
+/* GQA-fused single-token KV-cache decode attention (FP32 KV).
+ * Layout: Q[n_q_heads, head_dim], K/V[n_kv_heads, max_kv_len, head_dim], out[n_q_heads, head_dim].
+ * kv_stride_head is elements per KV head (0 defaults to kv_len * head_dim).
+ * window > 0 restricts attention to [max(0, kv_len - window), kv_len). */
+bool lggpu_gqa_decode_f32(
+    float* out,
+    const float* q,
+    const float* k_cache,
+    const float* v_cache,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t kv_len,
+    int64_t kv_stride_head,
+    int64_t head_dim,
+    float scale,
+    int64_t window);
+/* GQA-fused single-token KV-cache decode attention with IEEE FP16 K/V cache. */
+bool lggpu_gqa_decode_f16kv_f32(
+    float* out,
+    const float* q,
+    const uint16_t* k_cache_f16,
+    const uint16_t* v_cache_f16,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t kv_len,
+    int64_t kv_stride_head,
+    int64_t head_dim,
+    float scale,
+    int64_t window);
 /* General NCHW FP32 Conv2d (supports stride, pad, dilation, groups, optional bias). */
 bool lggpu_conv2d_f32(
     float* dst,

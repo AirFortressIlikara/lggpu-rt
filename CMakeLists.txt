@@ -77,6 +77,7 @@ set(LGGPU_BLAS_SOURCES
     src/op_gemm_i8.cpp
     src/op_gemm_f32.cpp
     src/op_math_f32.cpp
+    src/op_attn_f32.cpp
 )
 
 add_library(lggpu_pack STATIC
@@ -224,6 +225,16 @@ if(LGGPU_RT_BUILD_TESTS)
         target_link_libraries(lggpu_math_jit_test PRIVATE OpenMP::OpenMP_CXX)
     endif()
 
+    add_executable(lggpu_attn_test
+        tests/attn_test.cpp
+        src/op_attn_f32.cpp)
+    target_include_directories(lggpu_attn_test PRIVATE include src)
+    target_compile_options(lggpu_attn_test PRIVATE -O3 -fno-math-errno)
+    target_link_libraries(lggpu_attn_test PRIVATE Threads::Threads m)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(lggpu_attn_test PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+
     add_executable(lggpu_sync_board_test tests/sync_board_test.cpp)
     target_include_directories(lggpu_sync_board_test PRIVATE include)
     # rt_core's free hook calls lggpu_blas_invalidate_range and blas calls back
@@ -256,7 +267,8 @@ if(LGGPU_RT_BUILD_TESTS)
         lggpu_outbo_pool_test
         lggpu_blas_internal_test
         lggpu_pack_test
-        lggpu_math_jit_test)
+        lggpu_math_jit_test
+        lggpu_attn_test)
         add_test(NAME ${_host_test} COMMAND ${_host_test})
         set_tests_properties(${_host_test} PROPERTIES LABELS "host")
     endforeach()
