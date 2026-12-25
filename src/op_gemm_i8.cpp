@@ -1034,15 +1034,9 @@ bool lggpu_gemm_w4a8(
                         out_f32 + pt.n0, n, bias + pt.n0, m, pt.nc_real);
                 }
             } else {
-                for (int64_t r = 0; r < m; ++r) {
-                    const int32_t* cr = c_dev + r * pt.nc_pad;
-                    float* yr = out_f32 + r * n + pt.n0;
-                    const float as = a_scale_buf[pt.slot][static_cast<size_t>(r)];
-                    const float* ws = w_scale_buf[pt.slot].data();
-                    for (int64_t c = 0; c < pt.nc_real; ++c) {
-                        yr[c] += static_cast<float>(cr[c]) * as * ws[c];
-                    }
-                }
+                lggpu_dequant_c_i32_f32_acc(
+                    c_dev, pt.nc_pad, a_scale_buf[pt.slot].data(),
+                    w_scale_buf[pt.slot].data(), out_f32, m, n, pt.n0, pt.nc_real, 1);
             }
         }
     };

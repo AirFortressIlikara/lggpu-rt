@@ -567,6 +567,44 @@ void lggpu_pack_b_nk_i4_to_i8(
     }
 }
 
+namespace {
+
+inline void dequant_row_i32_f32(
+    const int32_t* __restrict__ ar,
+    const float* __restrict__ ws,
+    float as,
+    float* __restrict__ yr,
+    int64_t nc,
+    bool accumulate) {
+    int64_t c = 0;
+#if defined(__loongarch_sx)
+    const v4f vas = {as, as, as, as};
+    if (accumulate) {
+        for (; c + 4 <= nc; c += 4) {
+            const __m128i vi = __lsx_vld(ar + c, 0);
+            const v4f vf = reinterpret_cast<v4f>(__lsx_vffint_s_w(vi));
+            const v4f vw = reinterpret_cast<v4f>(__lsx_vld(ws + c, 0));
+            const v4f vy = reinterpret_cast<v4f>(__lsx_vld(yr + c, 0));
+            __lsx_vst(reinterpret_cast<__m128i>(vy + vf * vas * vw), yr + c, 0);
+        }
+    } else {
+        for (; c + 4 <= nc; c += 4) {
+            const __m128i vi = __lsx_vld(ar + c, 0);
+            const v4f vf = reinterpret_cast<v4f>(__lsx_vffint_s_w(vi));
+            const v4f vw = reinterpret_cast<v4f>(__lsx_vld(ws + c, 0));
+            __lsx_vst(reinterpret_cast<__m128i>(vf * vas * vw), yr + c, 0);
+        }
+    }
+#endif
+    if (accumulate) {
+        for (; c < nc; ++c) yr[c] += static_cast<float>(ar[c]) * as * ws[c];
+    } else {
+        for (; c < nc; ++c) yr[c] = static_cast<float>(ar[c]) * as * ws[c];
+    }
+}
+
+} // namespace
+
 void lggpu_dequant_c_i32_f32(
     const int32_t* acc,
     const float* a_scale,
@@ -580,13 +618,8 @@ void lggpu_dequant_c_i32_f32(
 #pragma omp parallel for schedule(static) if (m >= 8)
 #endif
     for (int64_t r = 0; r < m; ++r) {
-        const int32_t* ar = acc + r * nc;
-        float* yr = out + r * n_total + n_off;
-        const float as = a_scale[r];
-        const float* ws = w_scale + n_off;
-        for (int64_t c = 0; c < nc; ++c) {
-            yr[c] = static_cast<float>(ar[c]) * as * ws[c];
-        }
+        dequant_row_i32_f32(
+            acc + r * nc, w_scale + n_off, a_scale[r], out + r * n_total + n_off, nc, false);
     }
 }
 
@@ -604,12 +637,8 @@ void lggpu_dequant_c_i32_f32_strided(
 #pragma omp parallel for schedule(static) if (m >= 8)
 #endif
     for (int64_t r = 0; r < m; ++r) {
-        const int32_t* ar = acc + r * acc_stride;
-        float* yr = out + r * n_total + n_off;
-        const float as = a_scale[r];
-        for (int64_t c = 0; c < nc; ++c) {
-            yr[c] = static_cast<float>(ar[c]) * as * w_scale_slice[c];
-        }
+        dequant_row_i32_f32(
+            acc + r * acc_stride, w_scale_slice, a_scale[r], out + r * n_total + n_off, nc, false);
     }
 }
 
@@ -947,18 +976,8 @@ void lggpu_dequant_c_i32_f32_acc(
 #pragma omp parallel for schedule(static) if (m >= 8)
 #endif
     for (int64_t r = 0; r < m; ++r) {
-        const int32_t* cr = c_dev + r * c_stride;
-        float* yr = out + r * n_total + n_off;
-        const float as = a_scale[r];
-        if (accumulate) {
-            for (int64_t c = 0; c < nc; ++c) {
-                yr[c] += static_cast<float>(cr[c]) * as * w_scale[c];
-            }
-        } else {
-            for (int64_t c = 0; c < nc; ++c) {
-                yr[c] = static_cast<float>(cr[c]) * as * w_scale[c];
-            }
-        }
+        dequant_row_i32_f32(
+            c_dev + r * c_stride, w_scale, a_scale[r], out + r * n_total + n_off, nc, accumulate != 0);
     }
 }
 
