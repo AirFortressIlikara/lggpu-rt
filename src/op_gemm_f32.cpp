@@ -91,6 +91,7 @@ struct PendingFGemmTile {
     float* c_dst = nullptr;
     int64_t ldc = 0;
     bool accumulate = false;
+    const float* bias_row = nullptr;
 };
 
 bool ensure_bo(lggpu_bo** bo, size_t* have, size_t want) {
@@ -108,7 +109,7 @@ void writeback_fgemm32_slot(unsigned slot, PendingFGemmTile* pending) {
     if (!p.valid) return;
     const float* csrc = static_cast<const float*>(g_f32.c[slot]->cpu);
     lggpu::rt::gemm::writeback_fgemm32_tile(
-        csrc, p.m, p.nc, p.c_stride, p.c_dst, p.ldc, p.accumulate);
+        csrc, p.m, p.nc, p.c_stride, p.c_dst, p.ldc, p.accumulate, p.bias_row);
     p.valid = false;
 }
 
@@ -129,7 +130,8 @@ bool launch_fgemm32_tile_async(
     bool b_cache_ok,
     float* c_dst,
     int64_t ldc,
-    bool accumulate) {
+    bool accumulate,
+    const float* bias_row = nullptr) {
     const int64_t m_pad = ((m + 63) / 64) * 64;
     const int64_t n_pad = ((nc + 63) / 64) * 64;
     const int64_t kmax = lggpu::rt::gemm::pick_fgemm32_kmax(kc);
@@ -251,7 +253,7 @@ bool launch_fgemm32_tile_async(
     __sync_synchronize();
     if (!ring->submit_slot(slot, &lp)) return false;
 
-    pending[slot] = PendingFGemmTile{true, m, nc, n_pad, n_pad_b, c_dst, ldc, accumulate};
+    pending[slot] = PendingFGemmTile{true, m, nc, n_pad, n_pad_b, c_dst, ldc, accumulate, bias_row};
     if (f32_trace) {
         const auto us = [](auto t_start, auto t_end) {
             return std::chrono::duration<double, std::micro>(t_end - t_start).count();
@@ -430,13 +432,20 @@ bool run_fgemm32_core(
     bool b_trans_nk,
     float* c,
     int64_t ldc,
-    bool b_cache_ok) {
+    bool b_cache_ok,
+    const float* bias = nullptr) {
     if (m <= 0 || n <= 0 || k <= 0) return false;
     if (lggpu_rt_env_i64("LGGPU_F32_128X128", 0, 0, 1, 0) != 0) {
         int64_t nbr = 0, nbc = 0, nchunks = 0, log2nbc = 0;
         if (fgemm32_128x128_shape_ok(m, n, k, &nbr, &nbc, &nchunks, &log2nbc)) {
-            return run_fgemm32_128x128_core(
-                m, n, k, a, lda, b, ldb, b_trans_nk, c, ldc, b_cache_ok);
+            if (!run_fgemm32_128x128_core(
+                    m, n, k, a, lda, b, ldb, b_trans_nk, c, ldc, b_cache_ok)) {
+                return false;
+            }
+            if (bias) {
+                lggpu_add_bias_rows_strided_f32(c, ldc, bias, m, n);
+            }
+            return true;
         }
     }
     const int64_t m_pad = ((m + 63) / 64) * 64;
@@ -459,9 +468,10 @@ bool run_fgemm32_core(
                 ? (static_cast<size_t>(n0) * static_cast<size_t>(ldb) + static_cast<size_t>(k0))
                 : (static_cast<size_t>(k0) * static_cast<size_t>(ldb) + static_cast<size_t>(n0));
             const unsigned slot = tile_idx & 1u;
+            const bool is_last_k = (k0 + kc >= k);
             if (!launch_fgemm32_tile_async(
                     slot, &ring, pending, m, nc, kc, a + k0, lda, b, b_sub, b + b_sub, ldb, b_trans_nk,
-                    b_cache_ok, c + n0, ldc, k0 > 0)) {
+                    b_cache_ok, c + n0, ldc, k0 > 0, (bias && is_last_k) ? (bias + n0) : nullptr)) {
                 return false;
             }
             ++tile_idx;
@@ -533,25 +543,38 @@ bool lggpu_gemm_f32_ex(
     int64_t a_stride = a_stride_in;
     if (a_trans_km) {
         a_tmp.resize(static_cast<size_t>(m) * static_cast<size_t>(k));
-        for (int64_t kk = 0; kk < k; ++kk) {
-            const float* srow = a + kk * a_stride_in;
-            for (int64_t r = 0; r < m; ++r) {
-                a_tmp[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(kk)] = srow[r];
+        float* const a_out = a_tmp.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m * k >= 16384)
+#endif
+        for (int64_t r = 0; r < m; ++r) {
+            float* drow = a_out + static_cast<size_t>(r) * static_cast<size_t>(k);
+            for (int64_t kk = 0; kk < k; ++kk) {
+                drow[kk] = a[kk * a_stride_in + r];
             }
         }
-        a_ptr = a_tmp.data();
+        a_ptr = a_out;
         a_stride = k;
     }
 
     if (!has_c) {
-        if (!run_fgemm32_core(m, n, k, a_ptr, a_stride, b, b_stride, b_trans_nk, c_out, c_out_stride, b_cache_ok)) {
+        const bool fuse_bias = (bias != nullptr && alpha == 1.0f);
+        if (!run_fgemm32_core(
+                m, n, k, a_ptr, a_stride, b, b_stride, b_trans_nk, c_out, c_out_stride,
+                b_cache_ok, fuse_bias ? bias : nullptr)) {
             return false;
         }
         if (alpha != 1.0f) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m * n >= 16384)
+#endif
             for (int64_t r = 0; r < m; ++r) {
                 float* drow = c_out + r * c_out_stride;
                 for (int64_t j = 0; j < n; ++j) drow[j] *= alpha;
             }
+        }
+        if (bias && !fuse_bias) {
+            lggpu_add_bias_rows_strided_f32(c_out, c_out_stride, bias, m, n);
         }
     } else {
         // Compute product into a scratch buffer so c_in == c_out aliasing and c_in_trans are both safe.
@@ -560,8 +583,12 @@ bool lggpu_gemm_f32_ex(
         if (!run_fgemm32_core(m, n, k, a_ptr, a_stride, b, b_stride, b_trans_nk, p_tmp.data(), n, b_cache_ok)) {
             return false;
         }
+        const float* const p_base = p_tmp.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (m * n >= 16384)
+#endif
         for (int64_t r = 0; r < m; ++r) {
-            const float* prow = p_tmp.data() + static_cast<size_t>(r) * static_cast<size_t>(n);
+            const float* prow = p_base + static_cast<size_t>(r) * static_cast<size_t>(n);
             float* drow = c_out + r * c_out_stride;
             if (!c_in_trans) {
                 const float* crow = c_in + r * c_in_stride;
@@ -570,10 +597,9 @@ bool lggpu_gemm_f32_ex(
                 for (int64_t j = 0; j < n; ++j) drow[j] = alpha * prow[j] + beta * c_in[j * c_in_stride + r];
             }
         }
-    }
-
-    if (bias) {
-        lggpu_add_bias_rows_strided_f32(c_out, c_out_stride, bias, m, n);
+        if (bias) {
+            lggpu_add_bias_rows_strided_f32(c_out, c_out_stride, bias, m, n);
+        }
     }
     return true;
 }
@@ -747,7 +773,7 @@ bool lggpu_conv2d_gpu_f32(
                     w_g, k_gemm, false,
                     col_ptr, spatial, false,
                     0.0f, nullptr, 0, false,
-                    out_g, spatial, nullptr, true)) {
+                    out_g, spatial, nullptr, false)) {
                 return lggpu_conv2d_f32(
                     dst, input, weight, bias, n, c_in, h_in, w_in, c_out,
                     kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups);
