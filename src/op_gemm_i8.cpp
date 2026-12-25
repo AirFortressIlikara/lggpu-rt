@@ -339,6 +339,9 @@ void pack_b_kn_raw(
     int kb_count,
     int32_t* packed,
     int tc_end) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (tc_end >= 2)
+#endif
     for (int tc = 0; tc < tc_end; ++tc) {
         for (int kb = 0; kb < kb_count; ++kb) {
             int32_t* out = packed + (static_cast<size_t>(tc) * kb_stride + kb) * 128;
@@ -362,6 +365,10 @@ void pack_b_kn_raw(
                     ((r0 >> 24) & 0xffu) | (((r1 >> 24) & 0xffu) << 8) |
                     (((r2 >> 24) & 0xffu) << 16) | (((r3 >> 24) & 0xffu) << 24));
             }
+        }
+        if (kb_count < kb_stride) {
+            int32_t* tail = packed + (static_cast<size_t>(tc) * kb_stride + kb_count) * 128;
+            std::memset(tail, 0, static_cast<size_t>(kb_stride - kb_count) * 128 * sizeof(int32_t));
         }
     }
 }
@@ -831,10 +838,10 @@ bool lggpu_gemm_i8_raw(
     if (!lggpu_gemm32_compute_geom(m, k, n, &geom) || geom.blocks > 1024) return false;
 
     const int kb_count = static_cast<int>(k / 16);
-    const int kb_stride = 112;
+    int kb_stride = lggpu::rt::gemm::pick_gemm32_kb(k);
     if (kb_count > kb_stride) return false;
 
-    const lggpu_kernel_image* img = lggpu_rt_load_kernel("gemm32_1024.lgb");
+    const lggpu_kernel_image* img = load_gemm32_i32_img(&kb_stride);
     if (!img) return false;
 
     std::lock_guard<std::mutex> lk(g_g32.mu);
@@ -849,9 +856,6 @@ bool lggpu_gemm_i8_raw(
         return false;
     }
 
-    std::memset(g_g32.a[0]->cpu, 0, a_bytes);
-    std::memset(g_g32.b[0]->cpu, 0, b_bytes);
-    std::memset(g_g32.c[0]->cpu, 0, c_bytes);
     std::memset(g_g32.tickets[0]->cpu, 0, t_bytes);
 
     lggpu_pack_a_i8(a_mk, m, m, k, 0, k, kb_stride, static_cast<int32_t*>(g_g32.a[0]->cpu));
