@@ -846,4 +846,137 @@ bool lggpu_conv2d_gpu_f32(
     return true;
 }
 
+bool lggpu_conv2d_backward_input_gpu_f32(
+    float* dinput,
+    const float* doutput,
+    const float* weight,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w) {
+    if (!dinput || !doutput || !weight) return false;
+    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0) return false;
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0 || dil_h <= 0 || dil_w <= 0) return false;
+    const int64_t eff_kh = (kh - 1) * dil_h + 1;
+    const int64_t eff_kw = (kw - 1) * dil_w + 1;
+    const int64_t h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) return false;
+
+    const int64_t k_gemm = c_in * kh * kw;
+    const int64_t out_hw = h_out * w_out;
+    if (!lggpu_gemm_f32_preferred(k_gemm, c_out, out_hw)) {
+        return lggpu_conv2d_backward_input_f32(
+            dinput, doutput, weight, n, c_in, h_in, w_in, c_out,
+            kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
+    }
+
+    const int64_t in_chw = c_in * h_in * w_in;
+    const int64_t out_chw = c_out * out_hw;
+    thread_local std::vector<float> col_buf;
+    col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(out_hw));
+
+    for (int64_t bi = 0; bi < n; ++bi) {
+        const float* dy = doutput + bi * out_chw;
+        // col[k_gemm, out_hw] = weight^T[k_gemm, c_out] @ dy[c_out, out_hw]
+        if (!lggpu_gemm_f32_ex(
+                k_gemm, out_hw, c_out, 1.0f,
+                weight, k_gemm, true,
+                dy, out_hw, false,
+                0.0f, nullptr, 0, false,
+                col_buf.data(), out_hw, nullptr, false)) {
+            return lggpu_conv2d_backward_input_f32(
+                dinput, doutput, weight, n, c_in, h_in, w_in, c_out,
+                kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
+        }
+        if (!lggpu_col2im_f32(
+                dinput + bi * in_chw, col_buf.data(), c_in, h_in, w_in, kh, kw,
+                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool lggpu_conv2d_backward_weight_gpu_f32(
+    float* dweight,
+    float* dbias,
+    const float* doutput,
+    const float* input,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w) {
+    if (!dweight || !doutput || !input) return false;
+    if (n <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0) return false;
+    if (stride_h <= 0 || stride_w <= 0 || pad_h < 0 || pad_w < 0 || dil_h <= 0 || dil_w <= 0) return false;
+    const int64_t eff_kh = (kh - 1) * dil_h + 1;
+    const int64_t eff_kw = (kw - 1) * dil_w + 1;
+    const int64_t h_out = (h_in + 2 * pad_h - eff_kh) / stride_h + 1;
+    const int64_t w_out = (w_in + 2 * pad_w - eff_kw) / stride_w + 1;
+    if (h_out <= 0 || w_out <= 0) return false;
+
+    const int64_t k_gemm = c_in * kh * kw;
+    const int64_t out_hw = h_out * w_out;
+    if (!lggpu_gemm_f32_preferred(c_out, out_hw, k_gemm)) {
+        return lggpu_conv2d_backward_weight_f32(
+            dweight, dbias, doutput, input, n, c_in, h_in, w_in, c_out,
+            kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
+    }
+
+    const int64_t in_chw = c_in * h_in * w_in;
+    const int64_t out_chw = c_out * out_hw;
+    if (dbias) std::memset(dbias, 0, static_cast<size_t>(c_out) * sizeof(float));
+    thread_local std::vector<float> col_buf;
+    col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(out_hw));
+
+    for (int64_t bi = 0; bi < n; ++bi) {
+        if (!lggpu_im2col_f32(
+                col_buf.data(), input + bi * in_chw, c_in, h_in, w_in, kh, kw,
+                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)) {
+            return false;
+        }
+        const float* dy = doutput + bi * out_chw;
+        const float beta = (bi == 0) ? 0.0f : 1.0f;
+        // dweight[c_out, k_gemm] = dy[c_out, out_hw] @ col^T[out_hw, k_gemm] + beta * dweight
+        if (!lggpu_gemm_f32_ex(
+                c_out, k_gemm, out_hw, 1.0f,
+                dy, out_hw, false,
+                col_buf.data(), out_hw, true,
+                beta, (bi == 0) ? nullptr : dweight, k_gemm, false,
+                dweight, k_gemm, nullptr, false)) {
+            return lggpu_conv2d_backward_weight_f32(
+                dweight, dbias, doutput, input, n, c_in, h_in, w_in, c_out,
+                kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
+        }
+        if (dbias) {
+            for (int64_t co = 0; co < c_out; ++co) {
+                const float* drow = dy + co * out_hw;
+                float s = 0.0f;
+                for (int64_t i = 0; i < out_hw; ++i) s += drow[i];
+                dbias[co] += s;
+            }
+        }
+    }
+    return true;
+}
+
 } // extern "C"

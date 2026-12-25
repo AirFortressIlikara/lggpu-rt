@@ -215,6 +215,61 @@ inline __m128 attn_fp16x4_load_fallback(const uint16_t* src) {
 }
 #endif
 
+// In-register FP16 dot product (no temporary float buffer round-trip).
+inline float attn_dot_f16_f32(const float* __restrict__ q, const uint16_t* __restrict__ k_f16, int64_t n) {
+#if defined(__loongarch_sx)
+    const __m128i v_zero = __lsx_vreplgr2vr_w(0);
+    __m128 s0 = attn_splat_f32(0.0f);
+    __m128 s1 = attn_splat_f32(0.0f);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h8 = __lsx_vld(k_f16 + i, 0);
+        __m128 flo, fhi;
+        if (!attn_fp16x4_to_m128(__lsx_vilvl_h(v_zero, h8), &flo)) flo = attn_fp16x4_load_fallback(k_f16 + i);
+        if (!attn_fp16x4_to_m128(__lsx_vilvh_h(v_zero, h8), &fhi)) fhi = attn_fp16x4_load_fallback(k_f16 + i + 4);
+        s0 = __lsx_vfmadd_s(attn_ld_f32(q + i), flo, s0);
+        s1 = __lsx_vfmadd_s(attn_ld_f32(q + i + 4), fhi, s1);
+    }
+    float tmp[4];
+    __lsx_vst(__lsx_vfadd_s(s0, s1), tmp, 0);
+    float acc = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    for (; i < n; ++i) acc += q[i] * attn_fp16_to_f32(k_f16[i]);
+    return acc;
+#else
+    float acc = 0.0f;
+    for (int64_t i = 0; i < n; ++i) acc += q[i] * attn_fp16_to_f32(k_f16[i]);
+    return acc;
+#endif
+}
+
+// In-register FP16 online softmax accumulation (no temporary float buffer round-trip).
+inline void attn_online_acc_f16_f32(
+    float* __restrict__ acc,
+    const uint16_t* __restrict__ v_f16,
+    float alpha,
+    float p,
+    int64_t n) {
+#if defined(__loongarch_sx)
+    const __m128i v_zero = __lsx_vreplgr2vr_w(0);
+    const __m128 va = attn_splat_f32(alpha);
+    const __m128 vp = attn_splat_f32(p);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i h8 = __lsx_vld(v_f16 + i, 0);
+        __m128 flo, fhi;
+        if (!attn_fp16x4_to_m128(__lsx_vilvl_h(v_zero, h8), &flo)) flo = attn_fp16x4_load_fallback(v_f16 + i);
+        if (!attn_fp16x4_to_m128(__lsx_vilvh_h(v_zero, h8), &fhi)) fhi = attn_fp16x4_load_fallback(v_f16 + i + 4);
+        __m128 vo0 = __lsx_vfmadd_s(flo, vp, __lsx_vfmul_s(attn_ld_f32(acc + i), va));
+        __m128 vo1 = __lsx_vfmadd_s(fhi, vp, __lsx_vfmul_s(attn_ld_f32(acc + i + 4), va));
+        __lsx_vst(vo0, acc + i, 0);
+        __lsx_vst(vo1, acc + i + 4, 0);
+    }
+    for (; i < n; ++i) acc[i] = acc[i] * alpha + attn_fp16_to_f32(v_f16[i]) * p;
+#else
+    for (int64_t i = 0; i < n; ++i) acc[i] = acc[i] * alpha + attn_fp16_to_f32(v_f16[i]) * p;
+#endif
+}
+
 // Fused GQA FP16-K dot product: decodes each K chunk once in registers across all Q heads in the group.
 inline void attn_gqa_dot_f16_group(
     float* __restrict__ sr,
@@ -599,12 +654,70 @@ bool lggpu_sdpa_f16kv_f32(
     int64_t head_dim,
     float scale,
     bool causal) {
-    return sdpa_impl<uint16_t>(
-        out, q, k_f16, v_f16, mask, batch, n_q_heads, n_kv_heads, q_len, kv_len, head_dim, scale, causal,
-        [](const uint16_t* src, float* tmp, int64_t d) {
-            attn_fp16_row_to_f32(src, tmp, d);
-            return static_cast<const float*>(tmp);
-        });
+    if (!out || !q || !k_f16 || !v_f16) return false;
+    if (batch <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || q_len <= 0 || kv_len <= 0 || head_dim <= 0) {
+        return false;
+    }
+    if ((n_q_heads % n_kv_heads) != 0) return false;
+
+    const int64_t group = n_q_heads / n_kv_heads;
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const int64_t q_head_stride = q_len * head_dim;
+    const int64_t q_batch_stride = n_q_heads * q_head_stride;
+    const int64_t kv_head_stride = kv_len * head_dim;
+    const int64_t kv_batch_stride = n_kv_heads * kv_head_stride;
+    const int64_t total_rows = batch * n_q_heads * q_len;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (total_rows * kv_len >= 4096)
+#endif
+    for (int64_t idx = 0; idx < total_rows; ++idx) {
+        const int64_t qp = idx % q_len;
+        const int64_t bh = idx / q_len;
+        const int64_t qh = bh % n_q_heads;
+        const int64_t bi = bh / n_q_heads;
+        const int64_t kvh = qh / group;
+
+        const float* qr = q + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
+        const uint16_t* k_base = k_f16 + bi * kv_batch_stride + kvh * kv_head_stride;
+        const uint16_t* v_base = v_f16 + bi * kv_batch_stride + kvh * kv_head_stride;
+        const float* mask_row = mask ? (mask + qp * kv_len) : nullptr;
+        float* dst = out + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
+
+        const int64_t max_kp = causal ? std::min<int64_t>(kv_len, (kv_len - q_len) + qp + 1) : kv_len;
+
+        float acc_stack[256];
+        std::vector<float> acc_heap;
+        float* acc = acc_stack;
+        if (head_dim > 256) {
+            acc_heap.assign(static_cast<size_t>(head_dim), 0.0f);
+            acc = acc_heap.data();
+        } else {
+            std::memset(acc_stack, 0, static_cast<size_t>(head_dim) * sizeof(float));
+        }
+
+        float m_val = -std::numeric_limits<float>::infinity();
+        float l_val = 0.0f;
+        for (int64_t kp = 0; kp < max_kp; ++kp) {
+            float score = attn_dot_f16_f32(qr, k_base + kp * head_dim, head_dim) * eff_scale;
+            if (mask_row) score += mask_row[kp];
+            if (score == -std::numeric_limits<float>::infinity()) continue;
+            const float m_new = std::max(m_val, score);
+            const float alpha = (m_val == -std::numeric_limits<float>::infinity())
+                ? 0.0f
+                : std::exp(m_val - m_new);
+            const float p = std::exp(score - m_new);
+            m_val = m_new;
+            l_val = l_val * alpha + p;
+            attn_online_acc_f16_f32(acc, v_base + kp * head_dim, alpha, p, head_dim);
+        }
+
+        std::memcpy(dst, acc, static_cast<size_t>(head_dim) * sizeof(float));
+        if (l_val > 0.0f) {
+            attn_scale_inplace_f32(dst, 1.0f / l_val, head_dim);
+        }
+    }
+    return true;
 }
 
 bool lggpu_qk_norm_f32(

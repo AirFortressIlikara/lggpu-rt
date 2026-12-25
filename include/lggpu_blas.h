@@ -606,6 +606,43 @@ bool lggpu_conv2d_backward_weight_f32(
     int64_t pad_w,
     int64_t dil_h,
     int64_t dil_w);
+/* GPU-accelerated NCHW Conv2d input backward (uses lggpu_gemm_f32_ex + col2im, falls back to CPU). */
+bool lggpu_conv2d_backward_input_gpu_f32(
+    float* dinput,
+    const float* doutput,
+    const float* weight,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
+/* GPU-accelerated NCHW Conv2d weight (+ optional bias) backward (uses im2col + lggpu_gemm_f32_ex, falls back to CPU). */
+bool lggpu_conv2d_backward_weight_gpu_f32(
+    float* dweight,
+    float* dbias,
+    const float* doutput,
+    const float* input,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
 
 /* ---- Additional CV Operators -------------------------------------------- */
 /* NCHW 2D padding: mode 0 = constant(value), 1 = reflect, 2 = replicate. */
