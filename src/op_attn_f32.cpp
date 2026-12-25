@@ -321,6 +321,95 @@ bool gqa_decode_impl(
 
 } // namespace
 
+template <typename KvT, typename LoadFn>
+static bool sdpa_impl(
+    float* out,
+    const float* q,
+    const KvT* k,
+    const KvT* v,
+    const float* mask,
+    int64_t batch,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t head_dim,
+    float scale,
+    bool causal,
+    LoadFn&& load_kv_row) {
+    if (!out || !q || !k || !v) return false;
+    if (batch <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || q_len <= 0 || kv_len <= 0 || head_dim <= 0) {
+        return false;
+    }
+    if ((n_q_heads % n_kv_heads) != 0) return false;
+
+    const int64_t group = n_q_heads / n_kv_heads;
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const int64_t q_head_stride = q_len * head_dim;
+    const int64_t q_batch_stride = n_q_heads * q_head_stride;
+    const int64_t kv_head_stride = kv_len * head_dim;
+    const int64_t kv_batch_stride = n_kv_heads * kv_head_stride;
+    const int64_t total_rows = batch * n_q_heads * q_len;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (total_rows * kv_len >= 4096)
+#endif
+    for (int64_t idx = 0; idx < total_rows; ++idx) {
+        const int64_t qp = idx % q_len;
+        const int64_t bh = idx / q_len;
+        const int64_t qh = bh % n_q_heads;
+        const int64_t bi = bh / n_q_heads;
+        const int64_t kvh = qh / group;
+
+        const float* qr = q + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
+        const KvT* k_base = k + bi * kv_batch_stride + kvh * kv_head_stride;
+        const KvT* v_base = v + bi * kv_batch_stride + kvh * kv_head_stride;
+        const float* mask_row = mask ? (mask + qp * kv_len) : nullptr;
+        float* dst = out + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
+
+        const int64_t max_kp = causal ? std::min<int64_t>(kv_len, (kv_len - q_len) + qp + 1) : kv_len;
+
+        float acc_stack[256];
+        float kv_stack[256];
+        std::vector<float> acc_heap;
+        std::vector<float> kv_heap;
+        float* acc = acc_stack;
+        float* kv_buf = kv_stack;
+        if (head_dim > 256) {
+            acc_heap.assign(static_cast<size_t>(head_dim), 0.0f);
+            kv_heap.resize(static_cast<size_t>(head_dim));
+            acc = acc_heap.data();
+            kv_buf = kv_heap.data();
+        } else {
+            std::memset(acc_stack, 0, static_cast<size_t>(head_dim) * sizeof(float));
+        }
+
+        float m_val = -std::numeric_limits<float>::infinity();
+        float l_val = 0.0f;
+        for (int64_t kp = 0; kp < max_kp; ++kp) {
+            const float* kr = load_kv_row(k_base + kp * head_dim, kv_buf, head_dim);
+            float score = attn_dot_f32(qr, kr, head_dim) * eff_scale;
+            if (mask_row) score += mask_row[kp];
+            if (score == -std::numeric_limits<float>::infinity()) continue;
+            const float m_new = std::max(m_val, score);
+            const float alpha = (m_val == -std::numeric_limits<float>::infinity())
+                ? 0.0f
+                : std::exp(m_val - m_new);
+            const float p = std::exp(score - m_new);
+            m_val = m_new;
+            l_val = l_val * alpha + p;
+            const float* vr = load_kv_row(v_base + kp * head_dim, kv_buf, head_dim);
+            attn_online_acc_f32(acc, vr, alpha, p, head_dim);
+        }
+
+        std::memcpy(dst, acc, static_cast<size_t>(head_dim) * sizeof(float));
+        if (l_val > 0.0f) {
+            attn_scale_inplace_f32(dst, 1.0f / l_val, head_dim);
+        }
+    }
+    return true;
+}
+
 extern "C" {
 
 bool lggpu_rope_interleaved_f32(
@@ -375,67 +464,66 @@ bool lggpu_sdpa_f32(
     int64_t head_dim,
     float scale,
     bool causal) {
-    if (!out || !q || !k || !v) return false;
-    if (batch <= 0 || n_q_heads <= 0 || n_kv_heads <= 0 || q_len <= 0 || kv_len <= 0 || head_dim <= 0) {
-        return false;
-    }
-    if ((n_q_heads % n_kv_heads) != 0) return false;
+    return sdpa_impl<float>(
+        out, q, k, v, mask, batch, n_q_heads, n_kv_heads, q_len, kv_len, head_dim, scale, causal,
+        [](const float* src, float* /*tmp*/, int64_t /*d*/) { return src; });
+}
 
-    const int64_t group = n_q_heads / n_kv_heads;
-    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
-    const int64_t q_head_stride = q_len * head_dim;
-    const int64_t q_batch_stride = n_q_heads * q_head_stride;
-    const int64_t kv_head_stride = kv_len * head_dim;
-    const int64_t kv_batch_stride = n_kv_heads * kv_head_stride;
-    const int64_t total_rows = batch * n_q_heads * q_len;
+bool lggpu_sdpa_f16kv_f32(
+    float* out,
+    const float* q,
+    const uint16_t* k_f16,
+    const uint16_t* v_f16,
+    const float* mask,
+    int64_t batch,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t head_dim,
+    float scale,
+    bool causal) {
+    return sdpa_impl<uint16_t>(
+        out, q, k_f16, v_f16, mask, batch, n_q_heads, n_kv_heads, q_len, kv_len, head_dim, scale, causal,
+        [](const uint16_t* src, float* tmp, int64_t d) {
+            attn_fp16_row_to_f32(src, tmp, d);
+            return static_cast<const float*>(tmp);
+        });
+}
 
+bool lggpu_qk_norm_f32(
+    float* x,
+    const float* weight,
+    int64_t n_heads,
+    int64_t head_dim,
+    float eps,
+    bool add_one) {
+    if (!x || n_heads <= 0 || head_dim <= 0) return false;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (total_rows * kv_len >= 4096)
+#pragma omp parallel for schedule(static) if (n_heads * head_dim >= 4096)
 #endif
-    for (int64_t idx = 0; idx < total_rows; ++idx) {
-        const int64_t qp = idx % q_len;
-        const int64_t bh = idx / q_len;
-        const int64_t qh = bh % n_q_heads;
-        const int64_t bi = bh / n_q_heads;
-        const int64_t kvh = qh / group;
-
-        const float* qr = q + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
-        const float* k_base = k + bi * kv_batch_stride + kvh * kv_head_stride;
-        const float* v_base = v + bi * kv_batch_stride + kvh * kv_head_stride;
-        const float* mask_row = mask ? (mask + qp * kv_len) : nullptr;
-        float* dst = out + bi * q_batch_stride + qh * q_head_stride + qp * head_dim;
-
-        const int64_t max_kp = causal ? std::min<int64_t>(kv_len, (kv_len - q_len) + qp + 1) : kv_len;
-
-        float acc_stack[256];
-        std::vector<float> acc_heap;
-        float* acc = acc_stack;
-        if (head_dim > 256) {
-            acc_heap.assign(static_cast<size_t>(head_dim), 0.0f);
-            acc = acc_heap.data();
+    for (int64_t h = 0; h < n_heads; ++h) {
+        float* row = x + h * head_dim;
+        const float ss = attn_dot_f32(row, row, head_dim);
+        const float inv = 1.0f / std::sqrt(ss / static_cast<float>(head_dim) + eps);
+        if (!weight) {
+            attn_scale_inplace_f32(row, inv, head_dim);
         } else {
-            std::memset(acc_stack, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        }
-
-        float m_val = -std::numeric_limits<float>::infinity();
-        float l_val = 0.0f;
-        for (int64_t kp = 0; kp < max_kp; ++kp) {
-            float score = attn_dot_f32(qr, k_base + kp * head_dim, head_dim) * eff_scale;
-            if (mask_row) score += mask_row[kp];
-            if (score == -std::numeric_limits<float>::infinity()) continue;
-            const float m_new = std::max(m_val, score);
-            const float alpha = (m_val == -std::numeric_limits<float>::infinity())
-                ? 0.0f
-                : std::exp(m_val - m_new);
-            const float p = std::exp(score - m_new);
-            m_val = m_new;
-            l_val = l_val * alpha + p;
-            attn_online_acc_f32(acc, v_base + kp * head_dim, alpha, p, head_dim);
-        }
-
-        std::memcpy(dst, acc, static_cast<size_t>(head_dim) * sizeof(float));
-        if (l_val > 0.0f) {
-            attn_scale_inplace_f32(dst, 1.0f / l_val, head_dim);
+            int64_t i = 0;
+#if defined(__loongarch_sx)
+            const __m128 vinv = attn_splat_f32(inv);
+            const __m128 vone = attn_splat_f32(1.0f);
+            for (; i + 4 <= head_dim; i += 4) {
+                __m128 vw = attn_ld_f32(weight + i);
+                if (add_one) vw = __lsx_vfadd_s(vw, vone);
+                const __m128 vx = attn_ld_f32(row + i);
+                __lsx_vst(__lsx_vfmul_s(__lsx_vfmul_s(vx, vinv), vw), row + i, 0);
+            }
+#endif
+            for (; i < head_dim; ++i) {
+                const float w = add_one ? (1.0f + weight[i]) : weight[i];
+                row[i] = row[i] * inv * w;
+            }
         }
     }
     return true;

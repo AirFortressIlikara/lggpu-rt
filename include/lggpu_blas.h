@@ -391,6 +391,40 @@ bool lggpu_kv_append_f16_from_f32(
     int64_t pos_offset,
     int64_t max_kv_len,
     int64_t head_dim);
+/* Scaled Dot-Product Attention reading IEEE FP16 K/V cache directly (same layout as lggpu_sdpa_f32). */
+bool lggpu_sdpa_f16kv_f32(
+    float* out,
+    const float* q,
+    const uint16_t* k_f16,
+    const uint16_t* v_f16,
+    const float* mask,
+    int64_t batch,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t q_len,
+    int64_t kv_len,
+    int64_t head_dim,
+    float scale,
+    bool causal);
+/* In-place per-head RMSNorm for [n_heads, head_dim] (Qwen3/Qwen4/Gemma QK-norm).
+ * If weight != nullptr, scales by (add_one ? 1.0f + weight[i] : weight[i]). */
+bool lggpu_qk_norm_f32(
+    float* x,
+    const float* weight,
+    int64_t n_heads,
+    int64_t head_dim,
+    float eps,
+    bool add_one);
+/* Token embedding lookup: ids[seq_len] into table[vocab, dim] -> out[seq_len, dim]. */
+bool lggpu_embedding_f32(
+    float* out,
+    const float* table,
+    const int32_t* ids,
+    int64_t seq_len,
+    int64_t vocab,
+    int64_t dim);
+/* Fused GeGLU activation: dst[i] = GELU_tanh(gate[i]) * up[i]. */
+bool lggpu_geglu_f32(float* dst, const float* gate, const float* up, int64_t n);
 /* General NCHW FP32 Conv2d (supports stride, pad, dilation, groups, optional bias). */
 bool lggpu_conv2d_f32(
     float* dst,

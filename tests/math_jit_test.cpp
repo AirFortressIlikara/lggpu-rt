@@ -338,6 +338,21 @@ void test_jit_cache_and_mock() {
 int main() {
     test_math_ops();
     test_jit_cache_and_mock();
+    {
+        const float table[12] = {0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23};
+        const int32_t ids[3] = {2, 0, 1};
+        float out[12]{};
+        check(lggpu_embedding_f32(out, table, ids, 3, 3, 4), "embedding ok");
+        check(out[0] == 20.0f && out[4] == 0.0f && out[8] == 10.0f, "embedding vals");
+        const int32_t bad_id[1] = {3};
+        check(!lggpu_embedding_f32(out, table, bad_id, 1, 3, 4), "embedding oob rejected");
+
+        const float gate[3] = {0.0f, 1.0f, -1.0f};
+        const float up[3] = {2.0f, 3.0f, 4.0f};
+        float gg[3]{};
+        check(lggpu_geglu_f32(gg, gate, up, 3), "geglu ok");
+        check(std::abs(gg[0]) < 1e-6f && gg[1] > 2.5f && gg[2] < -0.6f, "geglu vals");
+    }
     if (g_failures != 0) {
         std::fprintf(stderr, "math_jit_test: %d failure(s)\n", g_failures);
         return 1;

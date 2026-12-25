@@ -999,4 +999,32 @@ bool lggpu_batchnorm2d_f32(
     return true;
 }
 
+bool lggpu_embedding_f32(
+    float* out,
+    const float* table,
+    const int32_t* ids,
+    int64_t seq_len,
+    int64_t vocab,
+    int64_t dim) {
+    if (!out || !table || !ids || seq_len <= 0 || vocab <= 0 || dim <= 0) return false;
+    const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
+    for (int64_t t = 0; t < seq_len; ++t) {
+        const int32_t id = ids[t];
+        if (id < 0 || id >= vocab) return false;
+        std::memcpy(out + t * dim, table + static_cast<int64_t>(id) * dim, row_bytes);
+    }
+    return true;
+}
+
+bool lggpu_geglu_f32(float* dst, const float* gate, const float* up, int64_t n) {
+    if (!dst || !gate || !up || n < 0) return false;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 16384)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+        dst[i] = gelu_scalar(gate[i]) * up[i];
+    }
+    return true;
+}
+
 } // extern "C"

@@ -210,11 +210,50 @@ void test_kv_append() {
           "kv_append overflow rejected");
 }
 
+void test_new_transformer_ops() {
+    // 1. lggpu_sdpa_f16kv_f32 matches lggpu_sdpa_f32
+    const int64_t B = 1, NQH = 4, NKVH = 2, QL = 5, KVL = 9, D = 32;
+    std::vector<float> q(B * NQH * QL * D), k(B * NKVH * KVL * D), v(B * NKVH * KVL * D);
+    std::vector<uint16_t> k16(k.size()), v16(v.size());
+    for (size_t i = 0; i < q.size(); ++i) q[i] = 0.2f * std::sin(0.11f * float(i));
+    for (size_t i = 0; i < k.size(); ++i) {
+        k[i] = 0.2f * std::cos(0.07f * float(i));
+        v[i] = 0.3f * std::sin(0.13f * float(i));
+        k16[i] = f32_to_fp16(k[i]);
+        v16[i] = f32_to_fp16(v[i]);
+    }
+    std::vector<float> o32(q.size(), 0.0f), o16(q.size(), 0.0f);
+    check(lggpu_sdpa_f32(o32.data(), q.data(), k.data(), v.data(), nullptr, B, NQH, NKVH, QL, KVL, D, 0.0f, true),
+          "sdpa f32 ref ok");
+    check(lggpu_sdpa_f16kv_f32(o16.data(), q.data(), k16.data(), v16.data(), nullptr, B, NQH, NKVH, QL, KVL, D, 0.0f, true),
+          "sdpa f16kv ok");
+    float max_err = 0.0f;
+    for (size_t i = 0; i < o32.size(); ++i) max_err = std::max(max_err, std::abs(o32[i] - o16[i]));
+    check(max_err < 1e-3f, "sdpa f16kv max_err < 1e-3");
+
+    // 2. lggpu_qk_norm_f32 (both w and 1+w contracts)
+    const int64_t NH = 3, HD = 16;
+    std::vector<float> x(NH * HD), xr(NH * HD), w(HD);
+    for (int64_t i = 0; i < HD; ++i) w[i] = 0.1f * float(i + 1);
+    for (int64_t i = 0; i < NH * HD; ++i) x[i] = xr[i] = 0.25f * std::sin(0.3f * float(i + 1));
+    check(lggpu_qk_norm_f32(x.data(), w.data(), NH, HD, 1e-6f, true), "qk_norm add_one ok");
+    for (int64_t h = 0; h < NH; ++h) {
+        double ss = 0.0;
+        for (int64_t i = 0; i < HD; ++i) ss += double(xr[h * HD + i]) * double(xr[h * HD + i]);
+        double inv = 1.0 / std::sqrt(ss / double(HD) + 1e-6);
+        for (int64_t i = 0; i < HD; ++i) {
+            double ref = double(xr[h * HD + i]) * inv * (1.0 + double(w[i]));
+            check(std::abs(double(x[h * HD + i]) - ref) < 1e-5, "qk_norm add_one val");
+        }
+    }
+}
+
 void test_invalid() {
     float buf[16]{};
     check(!lggpu_sdpa_f32(buf, buf, buf, buf, nullptr, 1, 5, 2, 1, 1, 4, 0.0f, false), "bad gqa ratio");
     check(!lggpu_gqa_decode_f32(buf, buf, buf, buf, 4, 3, 2, 0, 4, 0.0f, 0), "bad decode gqa");
     check(!lggpu_rope_interleaved_f32(buf, 0, 1, 8, 5, 10000.0f), "odd rope_dim");
+    check(!lggpu_qk_norm_f32(buf, buf, 0, 8, 1e-6f, false), "bad qk_norm");
 }
 
 } // namespace
@@ -224,6 +263,7 @@ int main() {
     test_gqa_decode();
     test_rope_interleaved();
     test_kv_append();
+    test_new_transformer_ops();
     test_invalid();
     if (g_failures > 0) {
         std::fprintf(stderr, "lggpu_attn_test: %d failure(s)\n", g_failures);
