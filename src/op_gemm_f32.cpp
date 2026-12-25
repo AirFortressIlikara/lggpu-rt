@@ -945,24 +945,85 @@ bool lggpu_conv2d_backward_weight_gpu_f32(
     const int64_t in_chw = c_in * h_in * w_in;
     const int64_t out_chw = c_out * out_hw;
     if (dbias) std::memset(dbias, 0, static_cast<size_t>(c_out) * sizeof(float));
+
+    struct Im2ColTransCtx {
+        const float* in_b;
+        int64_t c_in, h_in, w_in, kh, kw, h_out, w_out;
+        int64_t stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, k_gemm;
+    };
+    auto im2col_trans_into = [](void* raw_ctx, float* b_dst, int64_t dst_stride) {
+        const auto& cx = *static_cast<const Im2ColTransCtx*>(raw_ctx);
+        const int64_t in_hw = cx.h_in * cx.w_in;
+        const size_t tail_bytes = dst_stride > cx.k_gemm
+            ? static_cast<size_t>(dst_stride - cx.k_gemm) * sizeof(float)
+            : 0u;
+        // Iterate spatial output rows in the outer loop so writes to WC B-slot are contiguous along cc.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (cx.h_out * cx.w_out * cx.k_gemm >= 16384)
+#endif
+        for (int64_t oh = 0; oh < cx.h_out; ++oh) {
+            for (int64_t ow = 0; ow < cx.w_out; ++ow) {
+                float* drow = b_dst + static_cast<size_t>(oh * cx.w_out + ow) * static_cast<size_t>(dst_stride);
+                int64_t cc = 0;
+                for (int64_t ic = 0; ic < cx.c_in; ++ic) {
+                    const float* in_ch = cx.in_b + ic * in_hw;
+                    for (int64_t r = 0; r < cx.kh; ++r) {
+                        const int64_t ih = oh * cx.stride_h - cx.pad_h + r * cx.dil_h;
+                        if (ih < 0 || ih >= cx.h_in) {
+                            for (int64_t s = 0; s < cx.kw; ++s) drow[cc++] = 0.0f;
+                            continue;
+                        }
+                        const float* in_row = in_ch + ih * cx.w_in;
+                        for (int64_t s = 0; s < cx.kw; ++s) {
+                            const int64_t iw = ow * cx.stride_w - cx.pad_w + s * cx.dil_w;
+                            drow[cc++] = (iw >= 0 && iw < cx.w_in) ? in_row[iw] : 0.0f;
+                        }
+                    }
+                }
+                if (tail_bytes > 0) std::memset(drow + cx.k_gemm, 0, tail_bytes);
+            }
+        }
+    };
+
+    const int64_t m_pad_w = ((c_out + 63) / 64) * 64;
+    const int64_t row_blocks_w = m_pad_w / 64;
+    const int64_t n_tile_max_w =
+        row_blocks_w > 0 ? std::max<int64_t>(1, 1024 / row_blocks_w) * 64 : 0;
+    const bool direct_trans_b =
+        (n == 1) && out_hw <= 2048 && row_blocks_w <= 1024 && k_gemm <= n_tile_max_w &&
+        lggpu_rt_init() == 0;
+
     thread_local std::vector<float> col_buf;
-    col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(out_hw));
+    if (!direct_trans_b) {
+        col_buf.resize(static_cast<size_t>(k_gemm) * static_cast<size_t>(out_hw));
+    }
 
     for (int64_t bi = 0; bi < n; ++bi) {
-        if (!lggpu_im2col_f32(
-                col_buf.data(), input + bi * in_chw, c_in, h_in, w_in, kh, kw,
-                stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)) {
-            return false;
-        }
         const float* dy = doutput + bi * out_chw;
-        const float beta = (bi == 0) ? 0.0f : 1.0f;
-        // dweight[c_out, k_gemm] = dy[c_out, out_hw] @ col^T[out_hw, k_gemm] + beta * dweight
-        if (!lggpu_gemm_f32_ex(
+        bool ok = false;
+        if (direct_trans_b) {
+            Im2ColTransCtx cx{input + bi * in_chw, c_in, h_in, w_in, kh, kw, h_out, w_out,
+                              stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, k_gemm};
+            BPackCallback cb{im2col_trans_into, &cx};
+            ok = run_fgemm32_core(
+                c_out, k_gemm, out_hw, dy, out_hw, nullptr, 0, false,
+                dweight, k_gemm, false, nullptr, &cb);
+        } else {
+            if (!lggpu_im2col_f32(
+                    col_buf.data(), input + bi * in_chw, c_in, h_in, w_in, kh, kw,
+                    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)) {
+                return false;
+            }
+            const float beta = (bi == 0) ? 0.0f : 1.0f;
+            // dweight[c_out, k_gemm] = dy[c_out, out_hw] @ col^T[out_hw, k_gemm] + beta * dweight
+            ok = lggpu_gemm_f32_ex(
                 c_out, k_gemm, out_hw, 1.0f,
                 dy, out_hw, false,
                 col_buf.data(), out_hw, true,
                 beta, (bi == 0) ? nullptr : dweight, k_gemm, false,
-                dweight, k_gemm, nullptr, false)) {
+                dweight, k_gemm, nullptr, false);
+        }
+        if (!ok) {
             return lggpu_conv2d_backward_weight_f32(
                 dweight, dbias, doutput, input, n, c_in, h_in, w_in, c_out,
                 kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w);
