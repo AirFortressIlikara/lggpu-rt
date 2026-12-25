@@ -517,8 +517,111 @@ bool lggpu_sgd_step_f32(
     float dampening,
     float weight_decay,
     bool nesterov);
+/* Fused MSE loss (+ optional gradient w.r.t. pred): mean((pred - target)^2). */
+bool lggpu_mse_loss_f32(
+    float* out_loss,
+    float* grad_pred,
+    const float* pred,
+    const float* target,
+    int64_t n);
+/* Fused numerically-stable BCEWithLogits loss (+ optional gradient w.r.t. logits). */
+bool lggpu_bce_with_logits_f32(
+    float* out_loss,
+    float* grad_logits,
+    const float* logits,
+    const float* target,
+    int64_t n);
+/* Inverted Dropout forward (mask[i] is 0.0f or 1.0f; uses deterministic seed). */
+bool lggpu_dropout_f32(
+    float* dst,
+    float* mask,
+    const float* src,
+    int64_t n,
+    float p,
+    uint64_t seed);
+/* Inverted Dropout backward: dx[i] = dy[i] * mask[i] / (1 - p). */
+bool lggpu_dropout_backward_f32(
+    float* dx,
+    const float* dy,
+    const float* mask,
+    int64_t n,
+    float p);
+/* NCHW MaxPool2d backward (accumulates into dx using forward argmax indices from input). */
+bool lggpu_maxpool2d_backward_f32(
+    float* dx,
+    const float* dy,
+    const float* input,
+    int64_t n,
+    int64_t c,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w);
+/* NCHW Global Average Pool backward: [n, c] -> [n, c, h, w]. */
+bool lggpu_global_avgpool2d_backward_f32(
+    float* dx,
+    const float* dy,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w);
+/* NCHW Conv2d input backward (groups == 1, reuses col2im). */
+bool lggpu_conv2d_backward_input_f32(
+    float* dinput,
+    const float* doutput,
+    const float* weight,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
+/* NCHW Conv2d weight (+ optional bias) backward (groups == 1, reuses im2col). */
+bool lggpu_conv2d_backward_weight_f32(
+    float* dweight,
+    float* dbias,
+    const float* doutput,
+    const float* input,
+    int64_t n,
+    int64_t c_in,
+    int64_t h_in,
+    int64_t w_in,
+    int64_t c_out,
+    int64_t kh,
+    int64_t kw,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dil_h,
+    int64_t dil_w);
 
 /* ---- Additional CV Operators -------------------------------------------- */
+/* NCHW 2D padding: mode 0 = constant(value), 1 = reflect, 2 = replicate. */
+bool lggpu_pad2d_f32(
+    float* dst,
+    const float* src,
+    int64_t n,
+    int64_t c,
+    int64_t h,
+    int64_t w,
+    int64_t pad_top,
+    int64_t pad_bottom,
+    int64_t pad_left,
+    int64_t pad_right,
+    int mode,
+    float value);
 /* NCHW nearest-neighbor resize. */
 bool lggpu_resize_nearest_f32(
     float* dst,

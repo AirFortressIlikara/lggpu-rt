@@ -256,6 +256,89 @@ void test_more_cv_ops() {
           "groupnorm bad groups rejected");
 }
 
+void test_batch3_ops() {
+    // 1. MSE loss + grad
+    const float pred[4] = {1.0f, 3.0f, -1.0f, 2.0f};
+    const float tgt[4] = {0.0f, 1.0f, 1.0f, 2.0f};
+    float mse = 0.0f, g_mse[4]{};
+    check(lggpu_mse_loss_f32(&mse, g_mse, pred, tgt, 4), "mse ok");
+    check(std::abs(mse - 2.25f) < 1e-5f, "mse val");
+    check(std::abs(g_mse[1] - 1.0f) < 1e-5f && std::abs(g_mse[3]) < 1e-5f, "mse grad");
+
+    // 2. BCEWithLogits finite difference
+    const float logits[4] = {-2.0f, -0.5f, 0.5f, 3.0f};
+    const float btgt[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    float bce = 0.0f, g_bce[4]{};
+    check(lggpu_bce_with_logits_f32(&bce, g_bce, logits, btgt, 4), "bce ok");
+    const float eps = 1e-3f;
+    float lp[4] = {-2.0f, -0.5f + eps, 0.5f, 3.0f}, lm[4] = {-2.0f, -0.5f - eps, 0.5f, 3.0f};
+    float bp = 0.0f, bm = 0.0f;
+    lggpu_bce_with_logits_f32(&bp, nullptr, lp, btgt, 4);
+    lggpu_bce_with_logits_f32(&bm, nullptr, lm, btgt, 4);
+    check(std::abs(g_bce[1] - (bp - bm) / (2.0f * eps)) < 1e-3f, "bce grad fd");
+
+    // 3. Dropout forward + backward
+    std::vector<float> dsrc(64, 1.0f), ddst(64), dmask(64), ddx(64);
+    check(lggpu_dropout_f32(ddst.data(), dmask.data(), dsrc.data(), 64, 0.5f, 42), "dropout ok");
+    check(lggpu_dropout_backward_f32(ddx.data(), dsrc.data(), dmask.data(), 64, 0.5f), "dropout_bwd ok");
+    int kept = 0;
+    for (int i = 0; i < 64; ++i) {
+        if (dmask[i] > 0.0f) {
+            ++kept;
+            check(std::abs(ddst[i] - 2.0f) < 1e-5f && std::abs(ddx[i] - 2.0f) < 1e-5f, "dropout scale");
+        } else {
+            check(ddst[i] == 0.0f && ddx[i] == 0.0f, "dropout zero");
+        }
+    }
+    check(kept > 10 && kept < 54, "dropout ratio sane");
+
+    // 4. MaxPool2d backward
+    const float mp_in[16] = {
+        1, 3, 2, 0,
+        4, 2, 5, 1,
+        0, 7, 3, 2,
+        1, 2, 8, 6,
+    };
+    const float mp_dy[4] = {10, 20, 30, 40};
+    float mp_dx[16]{};
+    check(lggpu_maxpool2d_backward_f32(mp_dx, mp_dy, mp_in, 1, 1, 4, 4, 2, 2, 2, 2, 0, 0), "maxpool_bwd ok");
+    check(mp_dx[4] == 10 && mp_dx[6] == 20 && mp_dx[9] == 30 && mp_dx[14] == 40, "maxpool_bwd routing");
+
+    // 5. Global AvgPool2d backward
+    float gap_dx[8]{};
+    const float gap_dy[2] = {4.0f, 8.0f};
+    check(lggpu_global_avgpool2d_backward_f32(gap_dx, gap_dy, 1, 2, 2, 2), "gap_bwd ok");
+    check(std::abs(gap_dx[0] - 1.0f) < 1e-6f && std::abs(gap_dx[4] - 2.0f) < 1e-6f, "gap_bwd vals");
+
+    // 6. Conv2d backward input & weight adjoint check
+    const int64_t N = 2, CIN = 2, H = 4, W = 4, COUT = 3, KH = 3, KW = 3;
+    std::vector<float> cin(N * CIN * H * W), cw(COUT * CIN * KH * KW), cb(COUT, 0.1f);
+    std::vector<float> cout(N * COUT * H * W), cdy(cout.size());
+    std::vector<float> cdin(cin.size()), cdw(cw.size()), cdb(COUT);
+    for (size_t i = 0; i < cin.size(); ++i) cin[i] = std::sin(0.21f * float(i + 1));
+    for (size_t i = 0; i < cw.size(); ++i) cw[i] = std::cos(0.17f * float(i + 1));
+    for (size_t i = 0; i < cdy.size(); ++i) cdy[i] = std::sin(0.31f * float(i + 2));
+    check(lggpu_conv2d_f32(cout.data(), cin.data(), cw.data(), nullptr, N, CIN, H, W, COUT, KH, KW, 1, 1, 1, 1, 1, 1, 1),
+          "conv_fwd ok");
+    check(lggpu_conv2d_backward_input_f32(cdin.data(), cdy.data(), cw.data(), N, CIN, H, W, COUT, KH, KW, 1, 1, 1, 1, 1, 1),
+          "conv_bwd_in ok");
+    check(lggpu_conv2d_backward_weight_f32(cdw.data(), cdb.data(), cdy.data(), cin.data(), N, CIN, H, W, COUT, KH, KW, 1, 1, 1, 1, 1, 1),
+          "conv_bwd_w ok");
+    double lhs = 0.0, rhs_in = 0.0, rhs_w = 0.0;
+    for (size_t i = 0; i < cout.size(); ++i) lhs += double(cout[i]) * double(cdy[i]);
+    for (size_t i = 0; i < cin.size(); ++i) rhs_in += double(cin[i]) * double(cdin[i]);
+    for (size_t i = 0; i < cw.size(); ++i) rhs_w += double(cw[i]) * double(cdw[i]);
+    check(std::abs(lhs - rhs_in) < 1e-4 && std::abs(lhs - rhs_w) < 1e-4, "conv_bwd adjoint");
+
+    // 7. Pad2d (constant, reflect, replicate)
+    const float p_in[4] = {1, 2, 3, 4};
+    float p_c[16]{}, p_r[16]{}, p_e[16]{};
+    check(lggpu_pad2d_f32(p_c, p_in, 1, 1, 2, 2, 1, 1, 1, 1, 0, -1.0f), "pad const ok");
+    check(lggpu_pad2d_f32(p_r, p_in, 1, 1, 2, 2, 1, 1, 1, 1, 1, 0.0f), "pad reflect ok");
+    check(lggpu_pad2d_f32(p_e, p_in, 1, 1, 2, 2, 1, 1, 1, 1, 2, 0.0f), "pad replicate ok");
+    check(p_c[0] == -1.0f && p_c[5] == 1.0f && p_r[0] == 4.0f && p_e[0] == 1.0f && p_e[15] == 4.0f, "pad vals");
+}
+
 } // namespace
 
 int main() {
@@ -266,6 +349,7 @@ int main() {
     test_cv_ops();
     test_more_training_ops();
     test_more_cv_ops();
+    test_batch3_ops();
     if (g_failures > 0) {
         std::fprintf(stderr, "lggpu_train_cv_test: %d failure(s)\n", g_failures);
         return 1;
