@@ -285,6 +285,8 @@ void lggpu_blas_clear_caches(void) {
     lggpu_internal_clear_gemv_i4();
     lggpu_internal_clear_gemv_q4k();
     lggpu_internal_clear_gemv_q6k();
+    lggpu_internal_clear_gemv_s6k();
+    lggpu_internal_clear_gemv_s8k();
     lggpu_internal_clear_gemm_i8();
     lggpu_rt_cache_clear_versions();
 }

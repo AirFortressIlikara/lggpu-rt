@@ -75,6 +75,8 @@ set(LGGPU_BLAS_SOURCES
     src/op_gemv_i4.cpp
     src/op_gemv_q4k.cpp
     src/op_gemv_q6k.cpp
+    src/op_gemv_s6k.cpp
+    src/op_gemv_s8k.cpp
     src/op_gemm_i8.cpp
     src/op_gemm_f32.cpp
     src/op_math_f32.cpp

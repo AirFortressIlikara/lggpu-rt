@@ -151,6 +151,88 @@ bool lggpu_gemv_q6k_multi_batch(
     const int64_t* y_stride_list,
     const float* const* bias_list);
 
+/* Native Strata S6_K GEMV: w_s6k points to raw S6_K rows [n][k/256] (198 B per 256 weights).
+ * Requires k % 256 == 0. Activations are quantized per 64-element group matching BlockQ8_1_G64. */
+bool lggpu_gemv_s6k_preferred(int64_t n, int64_t k);
+bool lggpu_gemv_s6k(
+    int64_t n,
+    int64_t k,
+    const void* w_s6k,
+    const float* x,
+    float* y,
+    const float* bias,
+    uint64_t y_va);
+bool lggpu_gemv_s6k_multi(
+    int count,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_s6k_list,
+    const float* x,
+    float* const* y_list,
+    const float* const* bias_list);
+bool lggpu_gemv_s6k_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* w_s6k,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias);
+bool lggpu_gemv_s6k_multi_batch(
+    int count,
+    int64_t m,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_s6k_list,
+    const float* x,
+    int64_t x_stride,
+    float* const* y_list,
+    const int64_t* y_stride_list,
+    const float* const* bias_list);
+
+/* Native Strata S8_K GEMV: w_s8k points to raw S8_K rows [n][k/256] (262 B per 256 weights).
+ * Requires k % 256 == 0. Activations are quantized per 64-element group matching BlockQ8_1_G64. */
+bool lggpu_gemv_s8k_preferred(int64_t n, int64_t k);
+bool lggpu_gemv_s8k(
+    int64_t n,
+    int64_t k,
+    const void* w_s8k,
+    const float* x,
+    float* y,
+    const float* bias,
+    uint64_t y_va);
+bool lggpu_gemv_s8k_multi(
+    int count,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_s8k_list,
+    const float* x,
+    float* const* y_list,
+    const float* const* bias_list);
+bool lggpu_gemv_s8k_batch(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const void* w_s8k,
+    const float* x,
+    int64_t x_stride,
+    float* y,
+    int64_t y_stride,
+    const float* bias);
+bool lggpu_gemv_s8k_multi_batch(
+    int count,
+    int64_t m,
+    const int64_t* n_list,
+    int64_t k,
+    const void* const* w_s8k_list,
+    const float* x,
+    int64_t x_stride,
+    float* const* y_list,
+    const int64_t* y_stride_list,
+    const float* const* bias_list);
+
 /* ---- Prefill & General GEMM --------------------------------------------- */
 bool lggpu_gemm_w8a8_preferred(int64_t m, int64_t k, int64_t n);
 bool lggpu_gemm_f32_preferred(int64_t m, int64_t k, int64_t n);

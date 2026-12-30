@@ -18,6 +18,10 @@ SPECS = [
     ("gemv_q4k_8816_sk", "gemv_q4k_8816", "gemv_q4k_8816", "-DENABLE_SPLIT_K=1", 4),
     ("gemv_q6k_8816", "gemv_q6k_8816", "gemv_q6k_8816", "-DENABLE_SPLIT_K=0", 4),
     ("gemv_q6k_8816_sk", "gemv_q6k_8816", "gemv_q6k_8816", "-DENABLE_SPLIT_K=1", 4),
+    ("gemv_s6k_8816", "gemv_s6k_8816", "gemv_s6k_8816", "-DENABLE_SPLIT_K=0", 4),
+    ("gemv_s6k_8816_sk", "gemv_s6k_8816", "gemv_s6k_8816", "-DENABLE_SPLIT_K=1", 4),
+    ("gemv_s8k_8816", "gemv_s8k_8816", "gemv_s8k_8816", "-DENABLE_SPLIT_K=0", 4),
+    ("gemv_s8k_8816_sk", "gemv_s8k_8816", "gemv_s8k_8816", "-DENABLE_SPLIT_K=1", 4),
 ]
 
 for out_name, src_name, kern_name, opts, exp_stores in SPECS:
@@ -40,6 +44,27 @@ for out_name, src_name, kern_name, opts, exp_stores in SPECS:
     ir = ir.replace(
         "insertelement <4 x i32> <i32 poison, i32 0, i32 0, i32 0>",
         "insertelement <4 x i32> poison",
+    )
+    _shuf_id = [0]
+    def _fix_shuf(m):
+        dst, vec, idx = m.group(1), m.group(2), int(m.group(3))
+        if idx >= 4:
+            idx -= 4
+        tmp = f"%_shuf_e{_shuf_id[0]}"
+        _shuf_id[0] += 1
+        return (
+            f"{tmp} = extractelement <4 x i32> {vec}, i64 {idx}\n"
+            f"  {dst} = insertelement <4 x i32> poison, i32 {tmp}, i64 0"
+        )
+    ir = re.sub(
+        r"(%\w+)\s*=\s*shufflevector <4 x i32> (%\w+), <4 x i32> <i32 poison, i32 0, i32 0, i32 0>, <4 x i32> <i32 (0), i32 5, i32 6, i32 7>",
+        _fix_shuf,
+        ir,
+    )
+    ir = re.sub(
+        r"(%\w+)\s*=\s*shufflevector <4 x i32> <i32 poison, i32 0, i32 0, i32 0>, <4 x i32> (%\w+), <4 x i32> <i32 ([567]), i32 1, i32 2, i32 3>",
+        _fix_shuf,
+        ir,
     )
     ll.write_text(ir)
     env = dict(

@@ -75,6 +75,8 @@ void lggpu_internal_clear_gemv_i8(void);
 void lggpu_internal_clear_gemv_i4(void);
 void lggpu_internal_clear_gemv_q4k(void);
 void lggpu_internal_clear_gemv_q6k(void);
+void lggpu_internal_clear_gemv_s6k(void);
+void lggpu_internal_clear_gemv_s8k(void);
 void lggpu_internal_clear_gemm_i8(void);
 
 lggpu_bo* lggpu_rt_alloc_gtt_with_relief(

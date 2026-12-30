@@ -18,7 +18,7 @@ MASK64 = (1 << 64) - 1
 DEFAULT_PATTERNS = [
     r"^gemv_i8_f32_v12_k\d+_c[124]\.lgb$",
     r"^gemv_i4_f32_v13_k\d+_c[124]\.lgb$",
-    r"^gemv_q[46]k_8816(_sk)?\.lgb$",
+    r"^gemv_[qs][468]k_8816(_sk)?\.lgb$",
     r"^gemm32_1024\.lgb$",
     r"^gemm32_k\d+\.lgb$",
     r"^gemm32_f32_k\d+\.lgb$",
