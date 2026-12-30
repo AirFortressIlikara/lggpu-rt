@@ -950,4 +950,258 @@ bool lggpu_kv_append_f16_from_f32(
     return true;
 }
 
+#ifndef LGGPU_ATTN_STANDALONE
+#if defined(__loongarch_sx)
+static inline __m128 fa_lsx_expf(__m128 x) {
+    const __m128 r = attn_splat_f32(0x1.8p23f);
+    const __m128 z = __lsx_vfmadd_s(x, attn_splat_f32(0x1.715476p+0f), r);
+    const __m128 n = __lsx_vfsub_s(z, r);
+    const __m128 b = __lsx_vfmadd_s(
+        n, attn_splat_f32(-0x1.7f7d1cp-20f),
+        __lsx_vfmadd_s(n, attn_splat_f32(-0x1.62e4p-1f), x));
+    const __m128i e = __lsx_vslli_w(reinterpret_cast<__m128i>(z), 23);
+    const __m128 k = reinterpret_cast<__m128>(
+        __lsx_vadd_w(e, reinterpret_cast<__m128i>(attn_splat_f32(1.0f))));
+    const __m128 u = __lsx_vfmul_s(b, b);
+    const __m128 p1 = __lsx_vfmadd_s(attn_splat_f32(0x1.0e4020p-7f), b, attn_splat_f32(0x1.573e2ep-5f));
+    const __m128 p2 = __lsx_vfmadd_s(attn_splat_f32(0x1.555e66p-3f), b, attn_splat_f32(0x1.fffdb6p-2f));
+    const __m128 j = __lsx_vfmadd_s(
+        __lsx_vfmadd_s(p1, u, p2), u, __lsx_vfmul_s(attn_splat_f32(0x1.ffffecp-1f), b));
+    return __lsx_vfmadd_s(j, k, k);
+}
+#endif
+
+static inline void fa_convert_f16_or_f32_row(const void* src, float* dst, int64_t n, bool is_f16) {
+    if (!is_f16) {
+        std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(float));
+        return;
+    }
+    const uint16_t* h = static_cast<const uint16_t*>(src);
+    int64_t i = 0;
+#if defined(__loongarch_sx)
+    for (; i + 7 < n; i += 8) {
+        const __m128i hv = __lsx_vld(static_cast<const void*>(h + i), 0);
+        __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfcvtl_s_h(hv)), dst + i, 0);
+        __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfcvth_s_h(hv)), dst + i + 4, 0);
+    }
+#endif
+    for (; i < n; ++i) dst[i] = attn_fp16_to_f32(h[i]);
+}
+
+bool lggpu_attn_prefill_w8a8(
+    int64_t seq,
+    int64_t n_kv,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t head_dim,
+    float scale,
+    const float* q,
+    size_t q_nb1,
+    size_t q_nb2,
+    const void* k,
+    size_t k_nb1,
+    size_t k_nb2,
+    bool k_is_f16,
+    const void* v,
+    size_t v_nb1,
+    size_t v_nb2,
+    bool v_is_f16,
+    const uint16_t* mask_f16,
+    size_t mask_nb1,
+    float* out,
+    size_t out_nb1,
+    size_t out_nb2) {
+    if (!q || !k || !v || !out || seq < 64 || n_kv < 64 || n_kv_heads <= 0 ||
+        n_q_heads <= 0 || (n_q_heads % n_kv_heads) != 0 || head_dim != 128) {
+        return false;
+    }
+    const int64_t group = n_q_heads / n_kv_heads;
+    const int64_t m_grp = group * seq;
+
+    thread_local std::vector<float> q_grp, k_f32, v_f32, scores, o_grp, mask_f32;
+    thread_local std::vector<int8_t> k_i8, v_i8;
+    thread_local std::vector<float> k_sc, v_sc;
+    q_grp.resize(static_cast<size_t>(m_grp * head_dim));
+    k_f32.resize(static_cast<size_t>(n_kv * head_dim));
+    v_f32.resize(static_cast<size_t>(n_kv * head_dim));
+    scores.resize(static_cast<size_t>(m_grp * n_kv));
+    o_grp.resize(static_cast<size_t>(m_grp * head_dim));
+    k_i8.resize(static_cast<size_t>(n_kv * head_dim));
+    v_i8.resize(static_cast<size_t>(head_dim * n_kv));
+    k_sc.resize(static_cast<size_t>(n_kv));
+    v_sc.resize(static_cast<size_t>(head_dim));
+    if (mask_f16) mask_f32.resize(static_cast<size_t>(seq * n_kv));
+
+    // Capture raw pointers before OpenMP parallel regions (worker threads have
+    // their own empty thread_local vector instances).
+    float* q_grp_p = q_grp.data();
+    float* k_f32_p = k_f32.data();
+    float* v_f32_p = v_f32.data();
+    float* scores_p = scores.data();
+    float* o_grp_p = o_grp.data();
+    int8_t* k_i8_p = k_i8.data();
+    int8_t* v_i8_p = v_i8.data();
+    float* k_sc_p = k_sc.data();
+    float* v_sc_p = v_sc.data();
+    float* mask_f32_p = mask_f16 ? mask_f32.data() : nullptr;
+
+    const char* q_bytes = reinterpret_cast<const char*>(q);
+    const char* k_bytes = reinterpret_cast<const char*>(k);
+    const char* v_bytes = reinterpret_cast<const char*>(v);
+    const char* m_bytes = reinterpret_cast<const char*>(mask_f16);
+    char* o_bytes = reinterpret_cast<char*>(out);
+
+    if (mask_f32_p) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t qp = 0; qp < seq; ++qp) {
+            const void* mrow = m_bytes + static_cast<size_t>(qp) * mask_nb1;
+            fa_convert_f16_or_f32_row(mrow, mask_f32_p + qp * n_kv, n_kv, true);
+        }
+    }
+
+    for (int64_t g = 0; g < n_kv_heads; ++g) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) collapse(2)
+#endif
+        for (int64_t hl = 0; hl < group; ++hl) {
+            for (int64_t qp = 0; qp < seq; ++qp) {
+                const int64_t h = g * group + hl;
+                const char* qr = q_bytes + static_cast<size_t>(qp) * q_nb1 + static_cast<size_t>(h) * q_nb2;
+                std::memcpy(q_grp_p + (hl * seq + qp) * head_dim, qr, static_cast<size_t>(head_dim) * sizeof(float));
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t t = 0; t < n_kv; ++t) {
+            fa_convert_f16_or_f32_row(
+                k_bytes + static_cast<size_t>(t) * k_nb1 + static_cast<size_t>(g) * k_nb2,
+                k_f32_p + t * head_dim, head_dim, k_is_f16);
+        }
+        lggpu_quant_rowwise_f32_i8(k_f32_p, k_i8_p, k_sc_p, n_kv, head_dim);
+
+        if (!lggpu_gemm_w8a8_ex(
+                m_grp, n_kv, head_dim, q_grp_p, k_i8_p, k_sc_p, scores_p, nullptr, 0, false, false)) {
+            return false;
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t r = 0; r < m_grp; ++r) {
+            const int64_t qp = r % seq;
+            float* row = scores_p + r * n_kv;
+            const float* mrow = mask_f32_p ? (mask_f32_p + qp * n_kv) : nullptr;
+            float mx = -1e38f;
+            if (mrow) {
+                int64_t t = 0;
+#if defined(__loongarch_sx)
+                const __m128 vscale = attn_splat_f32(scale);
+                __m128 vmx = attn_splat_f32(-1e38f);
+                for (; t + 3 < n_kv; t += 4) {
+                    const __m128 sv = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
+                    const __m128 val = __lsx_vfadd_s(sv, attn_ld_f32(mrow + t));
+                    __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
+                    vmx = __lsx_vfmax_s(vmx, val);
+                }
+                __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
+                t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+                __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
+#endif
+                for (; t < n_kv; ++t) {
+                    const float val = row[t] * scale + mrow[t];
+                    row[t] = val;
+                    if (val > mx) mx = val;
+                }
+            } else {
+                for (int64_t t = 0; t < n_kv; ++t) {
+                    const float val = row[t] * scale;
+                    row[t] = val;
+                    if (val > mx) mx = val;
+                }
+            }
+            float sum = 0.0f;
+            int64_t t = 0;
+#if defined(__loongarch_sx)
+            const __m128 vmx = attn_splat_f32(mx);
+            const __m128 vclamp = attn_splat_f32(-80.0f);
+            __m128 vsum = attn_splat_f32(0.0f);
+            for (; t + 3 < n_kv; t += 4) {
+                const __m128 e = fa_lsx_expf(__lsx_vfmax_s(__lsx_vfsub_s(attn_ld_f32(row + t), vmx), vclamp));
+                __lsx_vst(reinterpret_cast<__m128i>(e), row + t, 0);
+                vsum = __lsx_vfadd_s(vsum, e);
+            }
+            __m128 t0 = __lsx_vfadd_s(vsum, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vsum), 0x0E)));
+            t0 = __lsx_vfadd_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+            __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &sum, 0, 0);
+#endif
+            for (; t < n_kv; ++t) {
+                const float d = row[t] - mx;
+                const float e = (d > -80.0f) ? std::exp(d) : 0.0f;
+                row[t] = e;
+                sum += e;
+            }
+            const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            t = 0;
+#if defined(__loongarch_sx)
+            const __m128 vinv = attn_splat_f32(inv);
+            for (; t + 3 < n_kv; t += 4) {
+                __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfmul_s(attn_ld_f32(row + t), vinv)), row + t, 0);
+            }
+#endif
+            for (; t < n_kv; ++t) row[t] *= inv;
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t t = 0; t < n_kv; ++t) {
+            fa_convert_f16_or_f32_row(
+                v_bytes + static_cast<size_t>(t) * v_nb1 + static_cast<size_t>(g) * v_nb2,
+                v_f32_p + t * head_dim, head_dim, v_is_f16);
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (int64_t d = 0; d < head_dim; ++d) {
+            float amax = 0.0f;
+            for (int64_t t = 0; t < n_kv; ++t) {
+                const float a = std::fabs(v_f32_p[t * head_dim + d]);
+                if (a > amax) amax = a;
+            }
+            const float sc = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
+            const float inv = 1.0f / sc;
+            v_sc_p[d] = sc;
+            int8_t* dst_r = v_i8_p + d * n_kv;
+            for (int64_t t = 0; t < n_kv; ++t) {
+                int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d] * inv));
+                qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                dst_r[t] = static_cast<int8_t>(qv);
+            }
+        }
+
+        // Skip outlier guard for P*V: softmax probabilities in [0,1] are bounded
+        // and naturally peaked on causal rows.
+        if (!lggpu_gemm_w8a8_ex(
+                m_grp, head_dim, n_kv, scores_p, v_i8_p, v_sc_p, o_grp_p, nullptr, 0, false, true)) {
+            return false;
+        }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) collapse(2)
+#endif
+        for (int64_t hl = 0; hl < group; ++hl) {
+            for (int64_t qp = 0; qp < seq; ++qp) {
+                const int64_t h = g * group + hl;
+                char* dr = o_bytes + static_cast<size_t>(h) * out_nb1 + static_cast<size_t>(qp) * out_nb2;
+                std::memcpy(dr, o_grp_p + (hl * seq + qp) * head_dim, static_cast<size_t>(head_dim) * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+#endif // !LGGPU_ATTN_STANDALONE
+
 } // extern "C"

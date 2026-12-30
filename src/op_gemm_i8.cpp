@@ -539,7 +539,8 @@ bool gemm_w8a8_impl(
     float* out_f32,
     const float* bias,
     uint64_t out_va,
-    bool b_cache_ok) {
+    bool b_cache_ok,
+    bool skip_outlier_guard = false) {
     if (!a_f32 || (!w_nk && (!dequant_fn || !b_key || !w_scale_ready)) ||
         !w_scale || !out_f32 || m <= 0 || n <= 0 || k <= 0) {
         return false;
@@ -567,7 +568,7 @@ bool gemm_w8a8_impl(
         a_f32, q_a.data(), a_scale.data(), row_amax.data(), row_sabs.data(), m, k);
 
     std::vector<SpikeEntry> repairs;
-    if (!lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false)) {
+    if (!skip_outlier_guard && !lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false)) {
         const float ratio = outlier_guard_ratio();
         const float inv_k = 1.0f / static_cast<float>(k);
         int64_t n_outlier = 0;
@@ -898,6 +899,37 @@ bool lggpu_gemm_i8_raw(
     return true;
 }
 
+bool lggpu_gemm_w8a8_ex(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const float* a_f32,
+    const int8_t* w_nk,
+    const float* w_scale,
+    float* out_f32,
+    const float* bias,
+    uint64_t out_va,
+    bool b_cache_ok,
+    bool skip_outlier_guard) {
+    const int64_t mstrip = gemm_i8_mstrip(256);
+    if (mstrip >= 64 && m >= 512 && n >= 256 && out_va == 0) {
+        for (int64_t r0 = 0; r0 < m; r0 += mstrip) {
+            const int64_t mb = std::min<int64_t>(mstrip, m - r0);
+            if (!gemm_w8a8_impl(
+                    mb, n, k, a_f32 + r0 * k, w_nk, w_nk, nullptr, nullptr,
+                    const_cast<float*>(w_scale), nullptr, out_f32 + r0 * n, bias, 0,
+                    b_cache_ok, skip_outlier_guard)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return gemm_w8a8_impl(
+        m, n, k, a_f32, w_nk, w_nk, nullptr, nullptr,
+        const_cast<float*>(w_scale), nullptr, out_f32, bias, out_va,
+        b_cache_ok, skip_outlier_guard);
+}
+
 bool lggpu_gemm_w8a8(
     int64_t m,
     int64_t n,
@@ -909,23 +941,8 @@ bool lggpu_gemm_w8a8(
     const float* bias,
     uint64_t out_va,
     bool b_cache_ok) {
-    // W8A8 pays per-strip quantization/lookup overhead, so mb=256 is optimal.
-    // M-strip=256 for w8a8 (verified 1.187 TOPS on 1024x1536x1536).
-    const int64_t mstrip = gemm_i8_mstrip(256);
-    if (mstrip >= 64 && m >= 512 && n >= 256 && out_va == 0) {
-        for (int64_t r0 = 0; r0 < m; r0 += mstrip) {
-            const int64_t mb = std::min<int64_t>(mstrip, m - r0);
-            if (!gemm_w8a8_impl(
-                    mb, n, k, a_f32 + r0 * k, w_nk, w_nk, nullptr, nullptr,
-                    const_cast<float*>(w_scale), nullptr, out_f32 + r0 * n, bias, 0, b_cache_ok)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return gemm_w8a8_impl(
-        m, n, k, a_f32, w_nk, w_nk, nullptr, nullptr,
-        const_cast<float*>(w_scale), nullptr, out_f32, bias, out_va, b_cache_ok);
+    return lggpu_gemm_w8a8_ex(
+        m, n, k, a_f32, w_nk, w_scale, out_f32, bias, out_va, b_cache_ok, false);
 }
 
 bool lggpu_gemm_w8a8_dequant(

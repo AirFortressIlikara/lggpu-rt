@@ -231,6 +231,7 @@ if(LGGPU_RT_BUILD_TESTS)
         tests/attn_test.cpp
         src/op_attn_f32.cpp)
     target_include_directories(lggpu_attn_test PRIVATE include src)
+    target_compile_definitions(lggpu_attn_test PRIVATE LGGPU_ATTN_STANDALONE=1)
     target_compile_options(lggpu_attn_test PRIVATE -O3 -fno-math-errno)
     target_link_libraries(lggpu_attn_test PRIVATE Threads::Threads m)
     if(OpenMP_CXX_FOUND)

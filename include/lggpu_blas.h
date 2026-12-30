@@ -177,6 +177,48 @@ bool lggpu_gemm_w8a8(
     uint64_t out_va,
     bool b_cache_ok);
 
+bool lggpu_gemm_w8a8_ex(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const float* a_f32,
+    const int8_t* w_nk,
+    const float* w_scale,
+    float* out_f32,
+    const float* bias,
+    uint64_t out_va,
+    bool b_cache_ok,
+    bool skip_outlier_guard);
+
+/* 3-stage W8A8 INT8 MMA GQA/MHA prefill attention:
+ * Stacks each KV head's query group (group * seq) into big GEMMs for Q*K^T
+ * and P*V, using LSX masked softmax in between.  P*V internally disables the
+ * activation outlier guard because softmax probabilities in [0,1] are bounded
+ * and peaked on causal rows.  Strides are in bytes. */
+bool lggpu_attn_prefill_w8a8(
+    int64_t seq,
+    int64_t n_kv,
+    int64_t n_q_heads,
+    int64_t n_kv_heads,
+    int64_t head_dim,
+    float scale,
+    const float* q,
+    size_t q_nb1,
+    size_t q_nb2,
+    const void* k,
+    size_t k_nb1,
+    size_t k_nb2,
+    bool k_is_f16,
+    const void* v,
+    size_t v_nb1,
+    size_t v_nb2,
+    bool v_is_f16,
+    const uint16_t* mask_f16,
+    size_t mask_nb1,
+    float* out,
+    size_t out_nb1,
+    size_t out_nb2);
+
 typedef void (*lggpu_dequant_rows_f32_fn)(
     const void* user_ctx,
     int64_t row0,
