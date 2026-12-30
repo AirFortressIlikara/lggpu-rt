@@ -324,7 +324,7 @@ bool gemv_i8_batch_impl(
     const float* bias,
     uint64_t scale_va,
     uint64_t y_va) {
-    if (!w_nk || !scale || !x || m <= 0 || n <= 0 || k <= 0) return false;
+    if (!w_nk || !scale || !x || !y || m <= 0 || n <= 0 || k <= 0) return false;
     const int64_t xs = (x_stride > 0) ? x_stride : k;
     const int64_t ys = (y_stride > 0) ? y_stride : n;
     if (xs < k || ys < n) return false;

@@ -87,6 +87,7 @@ bool write_lgb(const char* path, uint32_t version) {
     w[0] = LGGPU_RT_LGB_MAGIC;
     w[1] = version;
     w[2] = sizeof(w);
+    w[6] = 256u; /* kernarg_bytes: required by the ABI check */
     FILE* f = std::fopen(path, "wb");
     if (!f) {
         std::perror("fopen");
@@ -100,7 +101,7 @@ bool write_lgb(const char* path, uint32_t version) {
 int test_cache_invalidation() {
     TempTree tree;
     if (!tree.setup()) return 1;
-    if (!write_lgb(tree.p1, 1) || !write_lgb(tree.p2, 2)) return 1;
+    if (!write_lgb(tree.p1, 3) || !write_lgb(tree.p2, 4)) return 1;
 
     lggpu_rt_set_kernel_dir(tree.d1);
     const lggpu_kernel_image* img1 = lggpu_rt_load_kernel("same.lgb");
@@ -108,8 +109,8 @@ int test_cache_invalidation() {
         std::fprintf(stderr, "FAIL: first load returned null\n");
         return 1;
     }
-    if (lggpu_rt_kernel_version(img1) != 1) {
-        std::fprintf(stderr, "FAIL: first load version=%u, expected 1\n",
+    if (lggpu_rt_kernel_version(img1) != 3) {
+        std::fprintf(stderr, "FAIL: first load version=%u, expected 3\n",
                      lggpu_rt_kernel_version(img1));
         return 1;
     }
@@ -124,12 +125,12 @@ int test_cache_invalidation() {
         std::fprintf(stderr, "FAIL: set_kernel_dir returned the cached image\n");
         return 1;
     }
-    if (lggpu_rt_kernel_version(img2) != 2) {
-        std::fprintf(stderr, "FAIL: second load version=%u, expected 2\n",
+    if (lggpu_rt_kernel_version(img2) != 4) {
+        std::fprintf(stderr, "FAIL: second load version=%u, expected 4\n",
                      lggpu_rt_kernel_version(img2));
         return 1;
     }
-    if (lggpu_rt_kernel_version(img1) != 1) {
+    if (lggpu_rt_kernel_version(img1) != 3) {
         std::fprintf(stderr, "FAIL: previously returned image changed after cache clear\n");
         return 1;
     }
@@ -137,6 +138,13 @@ int test_cache_invalidation() {
     const lggpu_kernel_image* img3 = lggpu_rt_load_kernel("same.lgb");
     if (img3 != img2) {
         std::fprintf(stderr, "FAIL: second load was not cached\n");
+        return 1;
+    }
+
+    lggpu_rt_set_kernel_dir(tree.d1);
+    if (!write_lgb(tree.p1, 2)) return 1; /* outside ABI 3..6 */
+    if (lggpu_rt_load_kernel("same.lgb") != nullptr) {
+        std::fprintf(stderr, "FAIL: out-of-range ABI version accepted\n");
         return 1;
     }
     return 0;

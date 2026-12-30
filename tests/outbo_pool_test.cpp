@@ -123,6 +123,10 @@ int main(void) {
     CHECK(lggpu_rt_outbo_pool_create(&bad, &good_ops) == nullptr,
           "align below 64 KiB");
     bad = base_cfg;
+    bad.va_align = 0x4000;
+    CHECK(lggpu_rt_outbo_pool_create(&bad, &good_ops) == nullptr,
+          "align 16 KiB below 64 KiB");
+    bad = base_cfg;
     bad.va_align = 3ull << 20;
     CHECK(lggpu_rt_outbo_pool_create(&bad, &good_ops) == nullptr,
           "non-power-of-two align");

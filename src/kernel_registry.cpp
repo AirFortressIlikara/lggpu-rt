@@ -83,12 +83,13 @@ const lggpu_kernel_image* lggpu_rt_load_kernel(const char* name_or_path) {
         lggpu_rt_log(LGGPU_RT_LOG_WARN, "lggpu-rt: cannot locate kernel image %s\n", name_or_path);
         return nullptr;
     }
-    if (bytes.size() < 56 || bytes.size() > (1u << 20)) {
+    if (bytes.size() < LGGPU_RT_LGB_HEADER_WORDS * 4u ||
+        bytes.size() > LGGPU_RT_LGB_MAX_BYTES) {
         lggpu_rt_log(LGGPU_RT_LOG_WARN, "lggpu-rt: bad image size %zu for %s\n", bytes.size(), name_or_path);
         return nullptr;
     }
     lggpu_rt_image_header hdr{};
-    if (!lggpu_rt_image_parse(bytes.data(), bytes.size(), &hdr)) {
+    if (!lggpu_rt_image_parse_abi(bytes.data(), bytes.size(), 3u, 6u, false, &hdr)) {
         lggpu_rt_log(LGGPU_RT_LOG_WARN, "lggpu-rt: bad .lgb header in %s\n", name_or_path);
         return nullptr;
     }

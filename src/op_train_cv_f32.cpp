@@ -695,16 +695,16 @@ bool lggpu_im2col_f32(
             const float* srow = src_ch + ih * w;
             if (stride_w == 1) {
                 const int64_t iw_off = -pad_w + kw_i * dil_w;
-                const int64_t ow0 = std::max<int64_t>(0, -iw_off);
-                const int64_t ow1 = std::min<int64_t>(w_out, w - iw_off);
+                const int64_t ow0 = std::min<int64_t>(w_out, std::max<int64_t>(0, -iw_off));
+                const int64_t ow1 = std::min<int64_t>(w_out, std::max<int64_t>(0, w - iw_off));
                 if (ow0 > 0) std::memset(drow, 0, static_cast<size_t>(ow0) * sizeof(float));
                 if (ow1 > ow0) {
                     std::memcpy(drow + ow0, srow + iw_off + ow0,
                                 static_cast<size_t>(ow1 - ow0) * sizeof(float));
                 }
                 if (ow1 < w_out) {
-                    std::memset(drow + std::max<int64_t>(ow0, ow1), 0,
-                                static_cast<size_t>(w_out - std::max<int64_t>(ow0, ow1)) * sizeof(float));
+                    std::memset(drow + ow1, 0,
+                                static_cast<size_t>(w_out - ow1) * sizeof(float));
                 }
             } else {
                 for (int64_t ow = 0; ow < w_out; ++ow) {

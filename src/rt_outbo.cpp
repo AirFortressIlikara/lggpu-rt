@@ -56,11 +56,10 @@ lggpu_rt_outbo_pool* lggpu_rt_outbo_pool_create(
         cfg.va_end > kDriverVaLimit) {
         return nullptr;
     }
-    if (!is_power_of_two(cfg.va_align) || cfg.va_align < 0x4000ull) {
+    if (!is_power_of_two(cfg.va_align) || cfg.va_align < 0x10000ull) {
         return nullptr;
     }
     if ((cfg.va_base % cfg.va_align) != 0) return nullptr;
-    if (cfg.max_bytes == 0) return nullptr;
 
     auto* pool = new (std::nothrow) lggpu_rt_outbo_pool();
     if (pool == nullptr) return nullptr;
@@ -112,12 +111,21 @@ bool lggpu_rt_outbo_alloc(
 
     const uint64_t align = pool->config.va_align;
     const uint64_t stride = (static_cast<uint64_t>(bytes) + align - 1) & ~(align - 1);
+    uint64_t va = pool->next_va.load(std::memory_order_relaxed);
     for (int attempt = 0; attempt < 256; ++attempt) {
-        const uint64_t va = pool->next_va.fetch_add(stride, std::memory_order_relaxed);
         if (va >= pool->config.va_end ||
             static_cast<uint64_t>(bytes) > pool->config.va_end - va) {
-            pool->next_va.store(pool->config.va_base, std::memory_order_relaxed);
+            /* Wrap atomically; a plain store racing with another allocator's
+             * fetched VA could hand out the same range twice. */
+            if (pool->next_va.compare_exchange_weak(
+                    va, pool->config.va_base, std::memory_order_relaxed)) {
+                va = pool->config.va_base;
+            }
             continue;
+        }
+        if (!pool->next_va.compare_exchange_weak(
+                va, va + stride, std::memory_order_relaxed)) {
+            continue; /* va now holds the competing allocator's value */
         }
 
         void* cpu = nullptr;
@@ -130,10 +138,12 @@ bool lggpu_rt_outbo_alloc(
                 &cpu,
                 &actual_va,
                 &handle)) {
+            va = pool->next_va.load(std::memory_order_relaxed);
             continue;
         }
         if (cpu == nullptr || handle == nullptr || actual_va != va) {
             pool->ops.free_bo(pool->ops.user_data, handle);
+            va = pool->next_va.load(std::memory_order_relaxed);
             continue;
         }
         Entry entry{actual_va, cpu, bytes, handle};

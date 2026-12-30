@@ -53,6 +53,8 @@ struct FakeRingLog {
 };
 
 FakeRingLog g_fake_ring;
+bool g_fail_ring_wait = false;
+bool g_fail_ring_submit = false;
 
 struct FakeRingOps {
     static bool acquire() {
@@ -67,10 +69,10 @@ struct FakeRingOps {
     }
     static bool wait_slot(unsigned slot) {
         g_fake_ring.waited.push_back(slot);
-        return true;
+        return !g_fail_ring_wait;
     }
     static bool submit(const int* arg) {
-        if (!arg) return false;
+        if (!arg || g_fail_ring_submit) return false;
         g_fake_ring.submitted.push_back(g_fake_ring.cur_slot);
         return true;
     }
@@ -202,6 +204,24 @@ int main(void) {
               g_fake_ring.waited[1] == 2u &&
               g_fake_ring.waited[2] == 1u,
           "FIFO wait order on destruction");
+
+    g_fake_ring.reset();
+    {
+        ::lggpu::rt::sync::AsyncRingGuardT<FakeRingOps> ring;
+        CHECK(ring.acquire(), "failure-path ring acquire");
+        int arg = 1;
+        CHECK(ring.submit_slot(3u, &arg), "submit slot 3");
+        g_fail_ring_wait = true;
+        CHECK(!ring.wait_slot(3u), "wait failure is reported");
+        CHECK(ring.is_armed(3u), "wait failure keeps the slot armed");
+        g_fail_ring_wait = false;
+        CHECK(ring.wait_slot(3u), "retry wait succeeds");
+        CHECK(!ring.is_armed(3u), "slot disarmed only after wait succeeds");
+        g_fail_ring_submit = true;
+        CHECK(!ring.submit_slot(4u, &arg), "submit failure is reported");
+        CHECK(!ring.is_armed(4u), "failed submit leaves the slot unarmed");
+        g_fail_ring_submit = false;
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "sync_test: %d failure(s)\n", g_failures);

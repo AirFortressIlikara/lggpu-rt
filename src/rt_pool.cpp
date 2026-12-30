@@ -41,7 +41,6 @@ struct lggpu_rt_vram_pool {
     size_t chunk_bytes = 256ull << 20;
     bool enabled = true;
     bool trace = false;
-    bool exhausted = false;
     std::vector<Chunk> chunks;
     std::vector<lggpu_rt_pool_bo*> free_slices;
     size_t chunk_bytes_total = 0;
@@ -341,17 +340,21 @@ lggpu_rt_vram_pool* lggpu_rt_vram_pool_create(
 
 void lggpu_rt_vram_pool_destroy(lggpu_rt_vram_pool* pool) {
     if (!pool) return;
-    std::lock_guard<std::mutex> lock(pool->mu);
-    for (lggpu_rt_pool_bo* s : pool->free_slices) {
+    std::vector<lggpu_rt_pool_bo*> free_slices;
+    std::vector<lggpu_rt_vram_pool::Chunk> chunks;
+    {
+        std::lock_guard<std::mutex> lock(pool->mu);
+        free_slices.swap(pool->free_slices);
+        chunks.swap(pool->chunks);
+    }
+    for (lggpu_rt_pool_bo* s : free_slices) {
         delete s;
     }
-    pool->free_slices.clear();
     if (pool->ops.free_bo) {
-        for (const auto& c : pool->chunks) {
+        for (auto& c : chunks) {
             pool->ops.free_bo(pool->ops.user_data, &c.bo);
         }
     }
-    pool->chunks.clear();
     delete pool;
 }
 
@@ -385,19 +388,28 @@ lggpu_rt_pool_bo* lggpu_rt_vram_pool_alloc(lggpu_rt_vram_pool* pool, size_t byte
             return slice;
         }
     }
-    if (pool->exhausted) return nullptr;
-
     const size_t floor_chunk = kChunk < (64ull << 20) ? kChunk : (64ull << 20);
     const size_t try_sizes[3] = {kChunk, kChunk / 2, kChunk / 4};
     int last_rc = -ENOMEM;
     while (pool->next_va + pool->va_step <= pool->end_va) {
         const uint64_t va = pool->next_va;
-        pool->next_va += pool->va_step;
         for (size_t want_chunk : try_sizes) {
             if (want_chunk < size || want_chunk < floor_chunk) continue;
             lggpu_rt_pool_bo cbo{};
             last_rc = pool->ops.alloc_bo(pool->ops.user_data, va, want_chunk, &cbo);
             if (last_rc == 0) {
+                auto* slice = new (std::nothrow) lggpu_rt_pool_bo{};
+                if (!slice) {
+                    pool->ops.free_bo(pool->ops.user_data, &cbo);
+                    return nullptr;
+                }
+                slice->va = cbo.va;
+                slice->cpu = cbo.cpu;
+                slice->size = size;
+                slice->handle = 0;
+                slice->kind = LGGPU_RT_POOL_MEM_VRAM;
+                slice->suballoc = true;
+                pool->next_va += pool->va_step;
                 if (pool->trace) {
                     lggpu_rt_log(
                         LGGPU_RT_LOG_INFO,
@@ -409,20 +421,13 @@ lggpu_rt_pool_bo* lggpu_rt_vram_pool_alloc(lggpu_rt_vram_pool* pool, size_t byte
                 pool->chunks.push_back(lggpu_rt_vram_pool::Chunk{cbo, size});
                 pool->chunk_bytes_total += want_chunk;
                 pool->used_bytes_total += size;
-                auto* slice = new (std::nothrow) lggpu_rt_pool_bo{};
-                if (!slice) return nullptr;
-                slice->va = cbo.va;
-                slice->cpu = cbo.cpu;
-                slice->size = size;
-                slice->handle = 0;
-                slice->kind = LGGPU_RT_POOL_MEM_VRAM;
-                slice->suballoc = true;
                 return slice;
             }
             if (last_rc != -ENOMEM) break;
         }
         if (last_rc == -ENOMEM) {
-            pool->exhausted = true;
+            /* Transient: keep the VA slot for the next attempt so memory freed
+             * by the caller can be reused instead of permanently falling back. */
             if (pool->trace) {
                 lggpu_rt_log(
                     LGGPU_RT_LOG_WARN,
@@ -435,6 +440,7 @@ lggpu_rt_pool_bo* lggpu_rt_vram_pool_alloc(lggpu_rt_vram_pool* pool, size_t byte
             }
             break;
         }
+        pool->next_va += pool->va_step;
     }
     return nullptr;
 }
@@ -590,13 +596,16 @@ lggpu_rt_gap_pool* lggpu_rt_gap_pool_create(
 
 void lggpu_rt_gap_pool_destroy(lggpu_rt_gap_pool* pool) {
     if (!pool) return;
-    std::lock_guard<std::mutex> lock(pool->mu);
-    for (auto& c : pool->chunks) {
+    std::vector<lggpu_rt_gap_pool::Chunk> chunks;
+    {
+        std::lock_guard<std::mutex> lock(pool->mu);
+        chunks.swap(pool->chunks);
+    }
+    for (auto& c : chunks) {
         const lggpu_rt_pool_ops* ops =
             (c.is_vram && pool->vram_ops.free_bo) ? &pool->vram_ops : &pool->gtt_ops;
         release_bo(ops, &c.bo);
     }
-    pool->chunks.clear();
     delete pool;
 }
 
@@ -605,10 +614,21 @@ bool lggpu_rt_gap_pool_set_gaps(
     const lggpu_rt_va_gap* gaps,
     size_t gap_count) {
     if (!pool || !gaps || gap_count == 0) return false;
-    std::lock_guard<std::mutex> lock(pool->mu);
-    pool->gaps.assign(gaps, gaps + gap_count);
-    pool->gap_idx = 0;
-    pool->next_va = 0;
+    std::vector<lggpu_rt_gap_pool::Chunk> old_chunks;
+    {
+        std::lock_guard<std::mutex> lock(pool->mu);
+        old_chunks.swap(pool->chunks);
+        pool->gaps.assign(gaps, gaps + gap_count);
+        pool->gap_idx = 0;
+        pool->next_va = 0;
+        pool->chunk_bytes_total = 0;
+        pool->used_bytes_total = 0;
+    }
+    for (auto& c : old_chunks) {
+        const lggpu_rt_pool_ops* ops =
+            (c.is_vram && pool->vram_ops.free_bo) ? &pool->vram_ops : &pool->gtt_ops;
+        release_bo(ops, &c.bo);
+    }
     return true;
 }
 

@@ -259,8 +259,7 @@ bool lggpu_gemv_q4k(
     float* y,
     const float* bias,
     uint64_t y_va) {
-    (void)y_va;
-    return lggpu_gemv_q4k_multi(1, &n, k, &w_q4k, x, &y, bias ? &bias : nullptr);
+    return g_q4k.run_multi(1, &n, k, &w_q4k, x, &y, bias ? &bias : nullptr, y_va);
 }
 
 } // extern "C"

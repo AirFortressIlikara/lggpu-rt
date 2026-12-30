@@ -2,6 +2,7 @@
 #include "rt_internal.h"
 #include "lggpu_blas.h"
 #include "lggpu_rt_cache.h"
+#include "lggpu_rt_host.h"
 
 #include <atomic>
 #include <cerrno>
@@ -213,7 +214,19 @@ lggpu_bo* lggpu_rt_alloc_gtt_with_relief(
 void lggpu_rt_free_internal(lggpu_bo* bo) {
     if (!bo) return;
     if (lggpu_rt_bo_in_flight(bo)) {
-        lggpu_rt_sync();
+        const int rc = lggpu_rt_sync();
+        if (rc != 0) {
+            /* The device may still be reading this BO.  Leaking it is safer
+             * than unmapping it while in flight; the caller keeps ownership. */
+            lggpu_rt_log(LGGPU_RT_LOG_ERROR,
+                         "lggpu-rt: refusing to free in-flight BO after sync rc=%d\n", rc);
+            return;
+        }
+        if (lggpu_rt_bo_in_flight(bo)) {
+            lggpu_rt_log(LGGPU_RT_LOG_ERROR,
+                         "lggpu-rt: refusing to free BO still in flight after sync\n");
+            return;
+        }
     }
     if (bo->suballoc && bo->kind == LGGPU_MEM_VRAM) {
         lggpu_vram_free_slice(bo);
@@ -225,7 +238,17 @@ void lggpu_rt_free_internal(lggpu_bo* bo) {
 void lggpu_rt_free(lggpu_bo* bo) {
     if (!bo) return;
     if (lggpu_rt_bo_in_flight(bo)) {
-        lggpu_rt_sync();
+        const int rc = lggpu_rt_sync();
+        if (rc != 0) {
+            lggpu_rt_log(LGGPU_RT_LOG_ERROR,
+                         "lggpu-rt: refusing to free in-flight BO after sync rc=%d\n", rc);
+            return;
+        }
+        if (lggpu_rt_bo_in_flight(bo)) {
+            lggpu_rt_log(LGGPU_RT_LOG_ERROR,
+                         "lggpu-rt: refusing to free BO still in flight after sync\n");
+            return;
+        }
     }
     if (bo->cpu && bo->size) {
         lggpu_notify_bo_free(bo->cpu, static_cast<size_t>(bo->size));
@@ -374,7 +397,8 @@ int lggpu_rt_launch_typed_1d(
         if (desc.off + desc.size > args_end) args_end = desc.off + desc.size;
     }
     const uint32_t rec_off = (args_end + 7u) & ~7u;
-    if (static_cast<size_t>(rec_off) + 28u > ka.size()) return -EINVAL;
+    /* lggpu_rt_write_geom_record() writes the 100-byte record at rec_off. */
+    if (static_cast<size_t>(rec_off) + 100u > ka.size()) return -EINVAL;
     const uint32_t groups = static_cast<uint32_t>(items / wg);
     lggpu_rt_write_record(ka.data(), rec_off, items, groups, wg);
     return launch_1d_with_kernarg(img, ka, items, wg, slot);

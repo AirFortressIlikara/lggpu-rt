@@ -168,9 +168,20 @@ int lggpu_kcd_launch_wait_slot(unsigned slot);
  * its value.  Cached once; a caller uses it to decide whether a host-side read
  * needs a wait first. */
 bool lggpu_kcd_async_mode(void);
+/* Remaining launch tunables, sampled once with the rest of the table in
+ * get_launch_env().  lggpu_kcd.c uses these accessors instead of calling
+ * getenv() on every launch/allocation. */
+int lggpu_kcd_launch_env_alloc_trace(void);
+int lggpu_kcd_launch_env_stream_vendor(void);
+int lggpu_kcd_launch_env_dump_stream(void);
+const char* lggpu_kcd_launch_env_raw_packet(void);
+const char* lggpu_kcd_launch_env_waves_per_group(void);
+const char* lggpu_kcd_launch_env_cfg30(void);
+const char* lggpu_kcd_launch_env_cfg34(void);
+const char* lggpu_kcd_launch_env_prebuilt_kd(void);
 /* Does any dispatch that could still be running reference [lo, hi)?  Scans the
- * argument pages of the armed ring slots; a raw submission anywhere since the
- * last full sync makes the answer "yes" because its kernarg is not ours. */
+ * argument pages of the armed ring slots; a raw submission makes the answer
+ * "yes" for the rest of the process because its completion is not observable. */
 int lggpu_kcd_launch_bo_in_flight(uint64_t lo, uint64_t hi);
 /* Wait for the dispatch armed on the current slot, if it has not retired yet.
  * Returns 0 when nothing is in flight; cheap on the synchronous path because a

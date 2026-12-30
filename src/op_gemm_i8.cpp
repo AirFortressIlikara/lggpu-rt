@@ -808,6 +808,15 @@ bool gemm_w8a8_impl(
     return true;
 }
 
+int64_t gemm_i8_mstrip(int64_t default_mb) {
+    const char* env = std::getenv("LGGPU_GEMM_I8_MSTRIP");
+    if (!env || !*env) return default_mb;
+    char* end = nullptr;
+    long long v = std::strtoll(env, &end, 10);
+    if (end == env || v <= 0) return 0;
+    return static_cast<int64_t>(v & ~63LL);
+}
+
 } // namespace
 
 void lggpu_internal_clear_gemm_i8(void) {
@@ -834,8 +843,8 @@ bool lggpu_gemm_i8_raw(
     int32_t* c_mn) {
     if (!a_mk || !b_kn || !c_mn) return false;
     if (lggpu_rt_init() != 0) return false;
-    lggpu_gemm32_geom geom{};
-    if (!lggpu_gemm32_compute_geom(m, k, n, &geom) || geom.blocks > 1024) return false;
+    lggpu_gemm32_geom full_geom{};
+    if (!lggpu_gemm32_compute_geom(m, k, n, &full_geom) || full_geom.blocks > 1024) return false;
 
     const int kb_count = static_cast<int>(k / 16);
     int kb_stride = lggpu::rt::gemm::pick_gemm32_kb(k);
@@ -844,10 +853,16 @@ bool lggpu_gemm_i8_raw(
     const lggpu_kernel_image* img = load_gemm32_i32_img(&kb_stride);
     if (!img) return false;
 
+    // Raw path packs B once and has negligible per-strip host overhead, so
+    // mb=128 keeps A (128 KB) hottest in L1 across all N columns.
+    const int64_t mstrip = gemm_i8_mstrip(128);
+    const bool do_strip = (mstrip >= 64 && m >= 256 && n >= 256 && (m % 64) == 0 && (n % 64) == 0);
+    const int64_t max_mb = do_strip ? std::min<int64_t>(mstrip, m) : m;
+
     std::lock_guard<std::mutex> lk(g_g32.mu);
-    const size_t a_bytes = static_cast<size_t>(m / 32) * kb_stride * 128 * 4;
+    const size_t a_bytes = static_cast<size_t>(max_mb / 32) * kb_stride * 128 * 4;
     const size_t b_bytes = static_cast<size_t>(n / 32) * kb_stride * 128 * 4;
-    const size_t c_bytes = static_cast<size_t>(m) * n * 4;
+    const size_t c_bytes = static_cast<size_t>(max_mb) * n * 4;
     const size_t t_bytes = 64u << 10;
     if (!ensure_bo(&g_g32.a[0], &g_g32.a_bytes[0], a_bytes) ||
         !ensure_bo(&g_g32.b[0], &g_g32.b_bytes[0], b_bytes) ||
@@ -856,23 +871,30 @@ bool lggpu_gemm_i8_raw(
         return false;
     }
 
-    std::memset(g_g32.tickets[0]->cpu, 0, t_bytes);
-
-    lggpu_pack_a_i8(a_mk, m, m, k, 0, k, kb_stride, static_cast<int32_t*>(g_g32.a[0]->cpu));
+    // Pack B once and stream M-strips of max_mb rows so A stays hot in L1
+    // across all N columns while concurrent CUs share B columns.
     pack_b_kn_raw(b_kn, n, kb_stride, kb_count, static_cast<int32_t*>(g_g32.b[0]->cpu),
                   static_cast<int>(n / 32));
 
-    const uint64_t ptrs[8] = {
-        g_g32.a[0]->va,
-        g_g32.b[0]->va,
-        g_g32.c[0]->va,
-        static_cast<uint64_t>(n),
-        g_g32.tickets[0]->va,
-        static_cast<uint64_t>(geom.gmagic),
-        static_cast<uint64_t>(geom.gshift),
-        static_cast<uint64_t>(geom.rows_real)};
-    if (!launch_gemm32_tile(img, 0u, nullptr, ptrs, 8u, geom)) return false;
-    std::memcpy(c_mn, g_g32.c[0]->cpu, c_bytes);
+    for (int64_t r0 = 0; r0 < m; r0 += max_mb) {
+        const int64_t mb = std::min<int64_t>(max_mb, m - r0);
+        lggpu_gemm32_geom geom{};
+        if (!lggpu_gemm32_compute_geom(mb, k, n, &geom) || geom.blocks > 1024) return false;
+        std::memset(g_g32.tickets[0]->cpu, 0, t_bytes);
+        lggpu_pack_a_i8(
+            a_mk + r0 * k, mb, mb, k, 0, k, kb_stride, static_cast<int32_t*>(g_g32.a[0]->cpu));
+        const uint64_t ptrs[8] = {
+            g_g32.a[0]->va,
+            g_g32.b[0]->va,
+            g_g32.c[0]->va,
+            static_cast<uint64_t>(n),
+            g_g32.tickets[0]->va,
+            static_cast<uint64_t>(geom.gmagic),
+            static_cast<uint64_t>(geom.gshift),
+            static_cast<uint64_t>(geom.rows_real)};
+        if (!launch_gemm32_tile(img, 0u, nullptr, ptrs, 8u, geom)) return false;
+        std::memcpy(c_mn + r0 * n, g_g32.c[0]->cpu, static_cast<size_t>(mb) * n * 4);
+    }
     return true;
 }
 
@@ -887,6 +909,20 @@ bool lggpu_gemm_w8a8(
     const float* bias,
     uint64_t out_va,
     bool b_cache_ok) {
+    // W8A8 pays per-strip quantization/lookup overhead, so mb=256 is optimal.
+    // M-strip=256 for w8a8 (verified 1.187 TOPS on 1024x1536x1536).
+    const int64_t mstrip = gemm_i8_mstrip(256);
+    if (mstrip >= 64 && m >= 512 && n >= 256 && out_va == 0) {
+        for (int64_t r0 = 0; r0 < m; r0 += mstrip) {
+            const int64_t mb = std::min<int64_t>(mstrip, m - r0);
+            if (!gemm_w8a8_impl(
+                    mb, n, k, a_f32 + r0 * k, w_nk, w_nk, nullptr, nullptr,
+                    const_cast<float*>(w_scale), nullptr, out_f32 + r0 * n, bias, 0, b_cache_ok)) {
+                return false;
+            }
+        }
+        return true;
+    }
     return gemm_w8a8_impl(
         m, n, k, a_f32, w_nk, w_nk, nullptr, nullptr,
         const_cast<float*>(w_scale), nullptr, out_f32, bias, out_va, b_cache_ok);
@@ -906,6 +942,19 @@ bool lggpu_gemm_w8a8_dequant(
     const float* bias,
     uint64_t out_va,
     bool b_cache_ok) {
+    // M-strip=128 is the clear optimum for w8a8_dequant (pp512: 227.6 vs 218.9 at 256).
+    const int64_t mstrip = gemm_i8_mstrip(128);
+    if (mstrip >= 64 && m >= 256 && n >= 256 && out_va == 0) {
+        for (int64_t r0 = 0; r0 < m; r0 += mstrip) {
+            const int64_t mb = std::min<int64_t>(mstrip, m - r0);
+            if (!gemm_w8a8_impl(
+                    mb, n, k, a_f32 + r0 * k, w_key, nullptr, dequant_fn, user_ctx,
+                    w_scale, w_scale_ready, out_f32 + r0 * n, bias, 0, b_cache_ok)) {
+                return false;
+            }
+        }
+        return true;
+    }
     return gemm_w8a8_impl(
         m, n, k, a_f32, w_key, nullptr, dequant_fn, user_ctx,
         w_scale, w_scale_ready, out_f32, bias, out_va, b_cache_ok);
@@ -923,7 +972,8 @@ bool lggpu_gemm_w4a8(
     const float* bias,
     uint64_t out_va,
     bool b_cache_ok) {
-    if (!a_f32 || !w_q4 || !w_scales || !out_f32 || m <= 0 || n <= 0 || k <= 0 || group_size <= 0) {
+    if (!a_f32 || !w_q4 || !w_scales || !out_f32 || m <= 0 || n <= 0 || k <= 0 ||
+        group_size <= 0 || (group_size % 16) != 0 || (k % group_size) != 0) {
         return false;
     }
     if (lggpu_rt_init() != 0) return false;

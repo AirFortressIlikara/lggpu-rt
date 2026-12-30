@@ -3,11 +3,13 @@
 #include "lggpu_rt_host.h"
 
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -97,16 +99,49 @@ bool write_all(int fd, const char* data, size_t len) {
     return true;
 }
 
-void read_all(int fd, std::vector<uint8_t>* out) {
-    uint8_t buf[4096];
+bool write_all_nosigpipe(int fd, const char* data, size_t len) {
+    struct sigaction ign {};
+    struct sigaction old {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    const bool have_old = ::sigaction(SIGPIPE, &ign, &old) == 0;
+    const bool ok = write_all(fd, data, len);
+    if (have_old) ::sigaction(SIGPIPE, &old, nullptr);
+    return ok;
+}
+
+/* Drain stdout and stderr together.  Reading one pipe to EOF before the other
+ * deadlocks when the compiler fills the other pipe's buffer. */
+bool read_both(int out_fd, int err_fd, std::vector<uint8_t>* out,
+               std::vector<uint8_t>* err) {
+    struct pollfd fds[2] = {
+        {out_fd, POLLIN, 0},
+        {err_fd, POLLIN, 0},
+    };
     for (;;) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n > 0) {
-            out->insert(out->end(), buf, buf + n);
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
+        int live = 0;
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd >= 0) ++live;
+        }
+        if (live == 0) return true;
+        const int prc = ::poll(fds, 2, -1);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (fds[i].fd < 0 || fds[i].revents == 0) continue;
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            uint8_t buf[4096];
+            const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+            if (n > 0) {
+                std::vector<uint8_t>& dst = (i == 0) ? *out : *err;
+                dst.insert(dst.end(), buf, buf + n);
+            } else if (n == 0) {
+                fds[i].fd = -1;
+            } else if (errno != EINTR) {
+                fds[i].fd = -1;
+            }
         }
     }
 }
@@ -232,6 +267,21 @@ bool lggpu_rt_jit_compile_opencl(
     }
 
     const std::string abi_str = std::to_string(abi_version);
+    /* Build argv before fork: the child must not allocate or touch C++
+     * containers after fork in a possibly multi-threaded process. */
+    std::vector<const char*> argv;
+    argv.reserve(10);
+    if (is_python_script(compiler)) argv.push_back("python3");
+    argv.push_back(compiler.c_str());
+    argv.push_back("--kernel");
+    argv.push_back(kernel_name);
+    argv.push_back("--abi");
+    argv.push_back(abi_str.c_str());
+    if (options && *options) {
+        argv.push_back("--options");
+        argv.push_back(options);
+    }
+    argv.push_back(nullptr);
     const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(in_pipe[0]);
@@ -254,18 +304,6 @@ bool lggpu_rt_jit_compile_opencl(
         ::close(err_pipe[0]);
         ::close(err_pipe[1]);
 
-        std::vector<const char*> argv;
-        if (is_python_script(compiler)) argv.push_back("python3");
-        argv.push_back(compiler.c_str());
-        argv.push_back("--kernel");
-        argv.push_back(kernel_name);
-        argv.push_back("--abi");
-        argv.push_back(abi_str.c_str());
-        if (options && *options) {
-            argv.push_back("--options");
-            argv.push_back(options);
-        }
-        argv.push_back(nullptr);
         ::execvp(argv[0], const_cast<char* const*>(argv.data()));
         _exit(127);
     }
@@ -274,13 +312,12 @@ bool lggpu_rt_jit_compile_opencl(
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
 
-    const bool wrote = write_all(in_pipe[1], source, std::strlen(source));
+    const bool wrote = write_all_nosigpipe(in_pipe[1], source, std::strlen(source));
     ::close(in_pipe[1]);
 
     std::vector<uint8_t> lgb_bytes;
     std::vector<uint8_t> diag_bytes;
-    read_all(out_pipe[0], &lgb_bytes);
-    read_all(err_pipe[0], &diag_bytes);
+    (void)read_both(out_pipe[0], err_pipe[0], &lgb_bytes, &diag_bytes);
     ::close(out_pipe[0]);
     ::close(err_pipe[0]);
 

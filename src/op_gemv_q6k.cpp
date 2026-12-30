@@ -253,8 +253,7 @@ bool lggpu_gemv_q6k(
     float* y,
     const float* bias,
     uint64_t y_va) {
-    (void)y_va;
-    return lggpu_gemv_q6k_multi(1, &n, k, &w_q6k, x, &y, bias ? &bias : nullptr);
+    return g_q6k.run_multi(1, &n, k, &w_q6k, x, &y, bias ? &bias : nullptr, y_va);
 }
 
 } // extern "C"

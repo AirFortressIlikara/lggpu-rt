@@ -6,6 +6,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -55,12 +56,16 @@ bool try_read_file(
     if (sz <= 0) return false;
     const size_t n = static_cast<size_t>(sz);
     if (max_bytes > 0 && n > max_bytes) return false;
-    void* dst = alloc_fn ? alloc_fn(alloc_ctx, n) : nullptr;
-    if (!dst) return false;
+    /* Read before allocating the caller-owned buffer: if the read fails there
+     * is no matching free callback to give the buffer back. */
+    std::vector<uint8_t> tmp(n);
     size_t got = 0;
-    if (!lggpu_rt_host_read_file_into(path, dst, n, max_bytes, &got) || got != n) {
+    if (!lggpu_rt_host_read_file_into(path, tmp.data(), n, max_bytes, &got) || got != n) {
         return false;
     }
+    void* dst = alloc_fn ? alloc_fn(alloc_ctx, n) : nullptr;
+    if (!dst) return false;
+    std::memcpy(dst, tmp.data(), n);
     if (out_bytes) *out_bytes = n;
     return true;
 }

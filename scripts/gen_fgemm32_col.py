@@ -37,12 +37,17 @@ Committed images are rebuilt with (from the lggpu-rt directory):
     --pad-a 96 --pad-b 96 --out kernels/fgemm32_k2048_pad.lgb
 """
 import argparse
+import os
 import sys
 import tempfile
 from pathlib import Path
 
-ASM_DIR = Path("/home/ilikara/loonggpu-slop/work/ort131/onnxruntime/core/providers/lggpu/asm")
-TOOLS = Path("/home/ilikara/loonggpu-slop/lg200-llvm/build/bin")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ASM_DIR = Path(os.environ.get(
+    "LGGPU_ASM_DIR", REPO_ROOT / "work/ort131/onnxruntime/core/providers/lggpu/asm"))
+TOOLS = Path(os.environ.get("LGGPU_LLVM_BIN", REPO_ROOT / "lg200-llvm/build/bin"))
+TEMPLATE_DIR = Path(os.environ.get(
+    "LGGPU_FGEMM32_TEMPLATE_DIR", REPO_ROOT / "work/tmp/f32ship_deploy"))
 sys.path.insert(0, str(ASM_DIR))
 import mk_lgb  # noqa: E402
 
@@ -338,7 +343,7 @@ def main():
     args = ap.parse_args()
 
     src = (ASM_DIR / f"fgemm32_k{args.kmax}.s").read_text().splitlines()
-    tmpl = Path(f"/home/ilikara/loonggpu-slop/work/tmp/f32ship_deploy/fgemm32_k{args.kmax}.lgb")
+    tmpl = TEMPLATE_DIR / f"fgemm32_k{args.kmax}.lgb"
 
     # Fix two known disassembler defects recorded in images.txt (v102 misprinted)
     assert src[340] == "v_mov_b32 p0, v150, v150", src[340]

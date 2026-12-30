@@ -72,6 +72,17 @@ struct AsyncSlotTrackerT {
         return false;
     }
 
+    bool peek_oldest_armed(unsigned* out_slot) const {
+        for (unsigned i = 0u; i < count; ++i) {
+            const unsigned s = fifo[(head + i) % Slots];
+            if (armed[s]) {
+                if (out_slot) *out_slot = s;
+                return true;
+            }
+        }
+        return false;
+    }
+
     size_t active_count() const {
         size_t n = 0u;
         for (size_t i = 0u; i < Slots; ++i) {
@@ -125,30 +136,45 @@ public:
     bool wait_slot(unsigned slot) {
         const unsigned s = slot % Slots;
         if (!tracker_.is_armed(s)) return true;
+        if (!Ops::wait_slot(s)) return false;
         tracker_.mark_disarmed(s);
-        return Ops::wait_slot(s);
+        return true;
     }
 
     template <class LaunchArg>
     bool submit_slot(unsigned slot, const LaunchArg* arg) {
         const unsigned s = slot % Slots;
         if (!held_ || !arg) return false;
+        if (!tracker_.mark_armed(s)) return false;
         Ops::set_slot(s);
-        if (!Ops::submit(arg)) return false;
-        return tracker_.mark_armed(s);
+        if (!Ops::submit(arg)) {
+            tracker_.mark_disarmed(s);
+            return false;
+        }
+        return true;
     }
 
     bool pop_oldest_armed(unsigned* out_slot) {
         return tracker_.pop_oldest_armed(out_slot);
     }
 
+    bool peek_oldest_armed(unsigned* out_slot) const {
+        return tracker_.peek_oldest_armed(out_slot);
+    }
+
+    void mark_disarmed(unsigned slot) {
+        tracker_.mark_disarmed(slot % Slots);
+    }
+
     bool wait_all() {
         bool ok = true;
         unsigned s = 0u;
-        while (tracker_.pop_oldest_armed(&s)) {
-            if (held_ && !Ops::wait_slot(s)) {
+        while (tracker_.peek_oldest_armed(&s)) {
+            if (!held_ || !Ops::wait_slot(s)) {
                 ok = false;
+                break;
             }
+            tracker_.mark_disarmed(s);
         }
         return ok;
     }

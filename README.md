@@ -19,8 +19,13 @@ Clean-room runtime for the LG200 (2K3000) compute stack. It provides:
   GEMV (`i8`, `i4`, `q4k`, `q6k`), GEMM (`w8a8`, `w4a8`, `f32`, `f32_ex`, `f32_batch`),
   FP32 BLAS-L1 / NN primitives (`add`, `mul`, `axpy`, `dot`, `scale`, `bias_add`,
   `relu`, `sigmoid`, `tanh`, `silu`, `gelu`, `swiglu`, `softmax`, `rmsnorm`,
-  `layernorm`, `rope`, `maxpool2d`, `avgpool2d`, `batchnorm2d`, `conv2d`), and
-  GPU-accelerated `lggpu_conv2d_gpu_f32` (OpenMP `im2col` + zero-copy `1x1` fast path),
+  `layernorm`, `rope`, `rope_interleaved`, `maxpool2d`, `avgpool2d`, `batchnorm2d`,
+  `conv2d`, `conv2d_gpu`), attention (`sdpa`, `sdpa_f16kv`, `gqa_decode`,
+  `gqa_decode_f16kv`, `kv_append`, `qk_norm`, `embedding`, `geglu`), training
+  (`cross_entropy`, `mse_loss`, `bce_with_logits`, `dropout`, activations/norm backward,
+  `adamw_step`, `sgd_step`, conv2d backward), and CV (`pad2d`, `im2col`, `col2im`,
+  `resize_nearest`, `resize_bilinear`, `depthwise_conv2d`, `groupnorm`,
+  `transpose_nchw_nhwc`, `transpose_nhwc_nchw`, `global_avgpool2d`),
 - out-of-process OpenCL -> `.lgb` JIT with content-addressed disk cache
   (`src/rt_jit.cpp`, auto-detects `$HOME/lggpu-llvm-runtime/bin/compile-opencl` or
   `LGGPU_JIT_COMPILER`) and 1D launch helpers (`lggpu_rt_launch_{ptrs,typed}_1d`).
@@ -67,6 +72,10 @@ The build enables `-Wall -Wextra`. CMake options:
 - `LGGPU_RT_BUILD_TESTS` (default ON): build test binaries.
 - `LGGPU_RT_EMBED_ALL_KERNELS` (default OFF): embed all `.lgb` files from the kernel
   directory instead of the allowlisted set.
+- `LGGPU_PACK_ENABLE_LSX` (default ON): set OFF for a non-LSX LoongArch64 host.
+- `LGGPU_PACK_OPENMP` (default ON): set OFF to build `liblggpu_pack` without
+  OpenMP (useful for ThreadSanitizer runs, where uninstrumented libgomp barriers
+  otherwise report false races on the parallel pack loops).
 
 ## Install
 
@@ -77,9 +86,9 @@ cmake --install build-loongarch64 --prefix /usr/local
 Installs `liblggpu_rt.a`, `liblggpu_rt.so` (when shared is enabled), `liblggpu_blas.a`,
 `liblggpu_blas.so` and the public headers `lggpu_rt.h`, `lggpu_rt_image.h`,
 `lggpu_rt_pool.h`, `lggpu_rt_sync.h`, `lggpu_rt_mem.h`, `lggpu_rt_mem.hpp`,
-`lggpu_rt_host.h`, `lggpu_rt_cache.h`, `lggpu_rt_outbo.h`, `lggpu_rt_pack.h`,
-and `lggpu_blas.h`. The KCD layer is compiled from source by its consumers;
-its headers are not installed by this rule.
+`lggpu_rt_host.h`, `lggpu_rt_cache.h`, `lggpu_rt_cache.hpp`, `lggpu_rt_outbo.h`,
+`lggpu_rt_pack.h`, `lggpu_rt_gemm.hpp`, `lggpu_rt_gemv.hpp` and `lggpu_blas.h`. The KCD
+layer is part of `liblggpu_rt.so`; its internal headers (`src/kcd/`) are not installed.
 
 ## Tests
 
@@ -98,7 +107,12 @@ Device-less tests (no GPU/KCD required):
 ./build-loongarch64/lggpu_blas_internal_test
 ./build-loongarch64/lggpu_pack_test
 ./build-loongarch64/lggpu_math_jit_test
+./build-loongarch64/lggpu_attn_test
+./build-loongarch64/lggpu_train_cv_test
 ```
+
+Or run the labelled suite with `ctest --test-dir build-host -L host` (14 tests) and
+`ctest --test-dir build-loongarch64 -L board` (4 device tests, on a healthy board).
 
 They can also be built with a host compiler for local runs:
 
@@ -194,9 +208,10 @@ path. `LGGPU_VRAM` (default 1), `LGGPU_VRAM_CHUNK_MB` (16..256, default 256) and
 `lggpu-rt` is the single source for the LG200 KCD launch and runtime support layers used by
 both `pytorch-lg200` and `onnxruntime` (`work/ort131`):
 
-- `src/kcd/` + `src/rt_*.cpp` (`rt_sync`, `rt_mem`, `rt_outbo`, `rt_outbo_default`, `rt_host`,
-  `rt_cache`, `rt_image`, `rt_pool`, `rt_device`, `rt_env`, `rt_runtime`, etc.) build into
-  the shared library `liblggpu_rt.so`.
+- `src/kcd/` + `src/rt_*.cpp` (`rt_core`, `rt_sync`, `rt_mem`, `rt_outbo`, `rt_outbo_default`,
+  `rt_host`, `rt_cache`, `rt_image`, `rt_pool`, `rt_jit`) and `va_pool.cpp`,
+  `kernel_registry.cpp`, `transport_kcd.c`, `transport_userq.c` build into the shared
+  library `liblggpu_rt.so`.
 - Both `pytorch-lg200` (`c10` / `torch_cpu`) and `work/ort131` (`onnxruntime_providers_lggpu`)
   include headers directly from `lggpu-rt/include/` and `lggpu-rt/src/kcd/` (zero mirrored
   header copies in consumer trees) and link `liblggpu_rt.so` dynamically with `$ORIGIN`

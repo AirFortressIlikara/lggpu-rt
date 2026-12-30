@@ -177,7 +177,9 @@ typedef void (*lggpu_rt_log_fn)(
     void* user_data);
 
 /* Install an optional process-wide diagnostic log callback.  Pass NULL to
- * restore default stderr output. */
+ * restore default stderr output.  The callback can run while runtime internal
+ * locks (including the pool mutex) are held; it must not re-enter allocation
+ * or pool APIs. */
 LGGPU_RT_HOST_API void lggpu_rt_set_log_fn(
     lggpu_rt_log_fn fn,
     void* user_data);

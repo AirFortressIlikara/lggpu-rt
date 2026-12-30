@@ -33,6 +33,10 @@
  *   wait for completion.  High-level lggpu_blas.h functions acquire this lock
  *   after their per-operator mutex, so callers must not hold
  *   lggpu_rt_acquire() while calling them.
+ * - lggpu_rt_free()/lggpu_rt_free_internal() refuse to unmap a BO when draining
+ *   an in-flight dispatch fails (sync error) or when an untracked raw MCS
+ *   submission is still outstanding; the BO is deliberately leaked in that
+ *   case instead of being unmapped under the device.
  * - The single-device stream/event primitives live in lggpu_rt_sync.h.  Their
  *   sync/query paths call the installed sync callback; an event handle itself
  *   is not synchronized for concurrent use.

@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -35,6 +36,7 @@ bool is_power_of_two(size_t value) {
 std::mutex g_log_mu;
 lggpu_rt_log_fn g_log_fn = nullptr;
 void* g_log_user = nullptr;
+std::atomic<unsigned long long> g_atomic_write_seq{0};
 
 } // namespace
 
@@ -139,8 +141,13 @@ bool lggpu_rt_host_write_file_atomic(
     const void* data,
     size_t bytes) {
     if (!path || !*path || (!data && bytes != 0u)) return false;
+    /* The pid alone is not unique inside one process: two threads writing the
+     * same path would share the temp file and truncate each other. */
+    const unsigned long long seq =
+        g_atomic_write_seq.fetch_add(1u, std::memory_order_relaxed);
     const std::string tmp =
-        std::string(path) + "." + std::to_string(static_cast<long>(::getpid())) + ".tmp";
+        std::string(path) + "." + std::to_string(static_cast<long>(::getpid())) + "." +
+        std::to_string(seq) + ".tmp";
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
     const size_t written = (bytes > 0u) ? std::fwrite(data, 1, bytes, f) : 0u;

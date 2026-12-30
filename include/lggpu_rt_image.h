@@ -108,7 +108,8 @@ LGGPU_RT_IMAGE_API void lggpu_rt_image_patch_slot_karg(
 /* Cached read of LGGPU_KCD_WAVES (defaults to 16 if unset/out of [1, 64]). */
 LGGPU_RT_IMAGE_API uint32_t lggpu_rt_geom_default_waves(void);
 
-/* Write the 100-byte OpenCL/Rusticl geometry record at base + rec_off. */
+/* Write the 100-byte OpenCL/Rusticl geometry record at base + rec_off.  The
+ * leading 48 bytes are zeroed so callers may pass an uninitialised buffer. */
 static inline void lggpu_rt_write_geom_record(
     uint8_t* base,
     uint32_t rec_off,
@@ -117,6 +118,7 @@ static inline void lggpu_rt_write_geom_record(
     uint32_t wg) {
     uint64_t v64;
     uint32_t v32;
+    __builtin_memset(base + rec_off, 0, 48);
     v64 = items; __builtin_memcpy(base + rec_off + 48, &v64, 8);
     v64 = 1;     __builtin_memcpy(base + rec_off + 56, &v64, 8);
     v64 = 1;     __builtin_memcpy(base + rec_off + 64, &v64, 8);

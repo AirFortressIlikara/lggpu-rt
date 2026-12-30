@@ -491,9 +491,10 @@ bool run_fgemm32_core(
     }
     unsigned drain_slot = 0u;
     const bool f32_trace = lggpu_rt_env_str("LGGPU_F32_TRACE") != nullptr;
-    while (ring.pop_oldest_armed(&drain_slot)) {
+    while (ring.peek_oldest_armed(&drain_slot)) {
         const auto dw0 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (lggpu_rt_wait_slot(drain_slot) != 0) return false;
+        ring.mark_disarmed(drain_slot);
         const auto dw1 = f32_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         writeback_fgemm32_slot(drain_slot, pending);
         if (f32_trace) {
@@ -759,8 +760,10 @@ bool lggpu_conv2d_gpu_f32(
                         }
                         const float* in_row = in_plane + ih * cx.w_in;
                         if (cx.stride_w == 1 && cx.dil_w == 1) {
-                            const int64_t ow_start = std::max<int64_t>(0, cx.pad_w - s);
-                            const int64_t ow_end = std::min<int64_t>(cx.w_out, cx.w_in + cx.pad_w - s);
+                            const int64_t ow_start = std::min<int64_t>(
+                                cx.w_out, std::max<int64_t>(0, cx.pad_w - s));
+                            const int64_t ow_end = std::min<int64_t>(
+                                cx.w_out, std::max<int64_t>(0, cx.w_in + cx.pad_w - s));
                             if (ow_start > 0) {
                                 std::memset(dst_row, 0, static_cast<size_t>(ow_start) * sizeof(float));
                             }

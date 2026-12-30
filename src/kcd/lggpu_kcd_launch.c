@@ -140,6 +140,14 @@ struct kcd_launch_env_cfg {
   const char* aql_pages_dir;
   uint64_t aql_queue_obj;
   int aql_queue_fields;
+  int alloc_trace;
+  int stream_vendor;
+  int dump_stream;
+  const char* raw_packet;
+  const char* waves_per_group;
+  const char* cfg30;
+  const char* cfg34;
+  const char* prebuilt_kd;
 };
 
 static struct kcd_launch_env_cfg g_env_cfg;
@@ -238,6 +246,15 @@ static const struct kcd_launch_env_cfg* get_launch_env(void) {
         g_env_cfg.aql_queue_obj = (uint64_t)strtoull(s, NULL, 0);
       g_env_cfg.aql_queue_fields =
           (getenv("LGGPU_KCD_AQL_QUEUE_FIELDS") != NULL);
+      g_env_cfg.alloc_trace = (getenv("LGGPU_KCD_ALLOC_TRACE") != NULL);
+      g_env_cfg.stream_vendor =
+          (getenv("ORT_LGGPU_KCD_STREAM_VENDOR") != NULL);
+      g_env_cfg.dump_stream = (getenv("ORT_LGGPU_KCD_DUMP_STREAM") != NULL);
+      g_env_cfg.raw_packet = getenv("ORT_LGGPU_KCD_RAW_PACKET");
+      g_env_cfg.waves_per_group = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
+      g_env_cfg.cfg30 = getenv("ORT_LGGPU_KCD_CFG30");
+      g_env_cfg.cfg34 = getenv("ORT_LGGPU_KCD_CFG34");
+      g_env_cfg.prebuilt_kd = getenv("ORT_LGGPU_KCD_PREBUILT_KD");
       atomic_store_explicit(&g_env_ready, 1, memory_order_release);
     }
     simple_mtx_unlock(&g_env_mu);
@@ -247,6 +264,27 @@ static const struct kcd_launch_env_cfg* get_launch_env(void) {
 
 static unsigned launch_poll_us(void) {
   return get_launch_env()->poll_us;
+}
+
+int lggpu_kcd_launch_env_alloc_trace(void) {
+  return get_launch_env()->alloc_trace;
+}
+int lggpu_kcd_launch_env_stream_vendor(void) {
+  return get_launch_env()->stream_vendor;
+}
+int lggpu_kcd_launch_env_dump_stream(void) {
+  return get_launch_env()->dump_stream;
+}
+const char* lggpu_kcd_launch_env_raw_packet(void) {
+  return get_launch_env()->raw_packet;
+}
+const char* lggpu_kcd_launch_env_waves_per_group(void) {
+  return get_launch_env()->waves_per_group;
+}
+const char* lggpu_kcd_launch_env_cfg30(void) { return get_launch_env()->cfg30; }
+const char* lggpu_kcd_launch_env_cfg34(void) { return get_launch_env()->cfg34; }
+const char* lggpu_kcd_launch_env_prebuilt_kd(void) {
+  return get_launch_env()->prebuilt_kd;
 }
 
 static unsigned launch_poll_spins(void) {
@@ -529,23 +567,31 @@ static void launch_dump_completion(const char* when, int64_t t0) {
 }
 
 int lggpu_kcd_launch_prepare(int drm_fd) {
-  if (drm_fd < 0 || g_failed)
-    return -EINVAL;
-  if (g_vm_ready)
-    return g_vm_fd == drm_fd ? 0 : -EBUSY;
-  int rc = lggpu_kcd_init(&g_dev, drm_fd);
-  if (rc) {
-    fprintf(
-        stderr,
-        "lggpu: KCD ACQUIRE_VM failed on screen fd %d: %d\n",
-        drm_fd,
-        rc);
-    g_failed = 1;
-    return rc;
+  const bool owned = launch_lock_held();
+  if (!owned)
+    launch_lock_enter();
+  int rc;
+  if (drm_fd < 0 || g_failed) {
+    rc = -EINVAL;
+  } else if (g_vm_ready) {
+    rc = g_vm_fd == drm_fd ? 0 : -EBUSY;
+  } else {
+    rc = lggpu_kcd_init(&g_dev, drm_fd);
+    if (rc) {
+      fprintf(
+          stderr,
+          "lggpu: KCD ACQUIRE_VM failed on screen fd %d: %d\n",
+          drm_fd,
+          rc);
+      g_failed = 1;
+    } else {
+      g_vm_fd = drm_fd;
+      g_vm_ready = 1;
+    }
   }
-  g_vm_fd = drm_fd;
-  g_vm_ready = 1;
-  return 0;
+  if (!owned)
+    launch_lock_leave();
+  return rc;
 }
 
 int lggpu_kcd_launch_open_node(
@@ -588,7 +634,13 @@ int lggpu_kcd_launch_open_node(
 }
 
 struct lggpu_kcd_device* lggpu_kcd_launch_device(void) {
-  return g_vm_ready ? &g_dev : NULL;
+  const bool owned = launch_lock_held();
+  if (!owned)
+    launch_lock_enter();
+  struct lggpu_kcd_device* dev = g_vm_ready ? &g_dev : NULL;
+  if (!owned)
+    launch_lock_leave();
+  return dev;
 }
 
 /* After a successful lggpu_kcd_launch_run(): the word the caller must wait on
@@ -621,9 +673,15 @@ int lggpu_kcd_launch_completion(
     uint64_t* before,
     int64_t* armed_ns,
     uint64_t* seq) {
+  const bool owned = launch_lock_held();
+  if (!owned)
+    launch_lock_enter();
   const unsigned s = g_karg_slot % LGGPU_KCD_RING_SLOTS;
-  if (!g_completion[s] || !launch_fence_enabled())
+  if (!g_completion[s] || !launch_fence_enabled()) {
+    if (!owned)
+      launch_lock_leave();
     return false;
+  }
   *word = (volatile uint64_t*)sig_cpu_slot(s) + launch_fence_word();
   /* Word 0 has a robust "before" -- the value we armed it to -- so the answer
    * cannot depend on whether the GPU wrote it before this call.  A control word
@@ -632,6 +690,8 @@ int lggpu_kcd_launch_completion(
   *before = launch_fence_word() == 0 ? launch_arm_value() : **word;
   *armed_ns = g_armed_ns[s];
   *seq = g_last_seq;
+  if (!owned)
+    launch_lock_leave();
   return true;
 }
 
@@ -724,9 +784,28 @@ static int launch_wait_complete(void) {
   return launch_wait_slot(g_karg_slot);
 }
 
+/* Wait for every slot that could still be in flight.  Unsubmitted slots have
+ * g_completion == NULL; already-retired slots are skipped by their completion
+ * word so old armed_ns is not folded into the runtime stats again. */
+static int launch_wait_all_locked(void) {
+  if (g_failed)
+    return -EIO;
+  for (unsigned s = 0; s < LGGPU_KCD_RING_SLOTS; ++s) {
+    if (!g_completion[s])
+      continue;
+    if (__atomic_load_n(g_completion[s], __ATOMIC_ACQUIRE) !=
+        launch_arm_value())
+      continue;
+    const int rc = launch_wait_slot(s);
+    if (rc)
+      return rc;
+  }
+  return 0;
+}
+
 int lggpu_kcd_launch_acquire(void) {
   launch_lock_enter();
-  int rc = launch_wait_complete();
+  int rc = launch_wait_all_locked();
   if (rc)
     launch_lock_leave();
   return rc;
@@ -863,8 +942,10 @@ static int launch_sync_locked(void) {
   /* Even when everything had already retired, order the GPU's writes before
    * the caller's host reads on a weakly ordered machine. */
   atomic_thread_fence(memory_order_seq_cst);
-  /* Nothing we know how to track can still be reading a BO after this. */
-  g_raw_submits = 0;
+  /* A raw MCS stream has no completion witness we can observe (only CP
+   * consumption is polled in launch_submit_raw_locked), so it stays marked
+   * in flight for the lifetime of the process.  Callers that really need to
+   * reuse BOs after a raw submission must use a tracked launch instead. */
   return 0;
 }
 
@@ -1055,6 +1136,15 @@ static int launch_run_locked(
   const bool fast_karg = s->skip_sm_zero != 0 && s->ki_zext_count == 0 &&
       !lggpu_kcd_witness_enabled() &&
       !ecfg->full_karg_zero;
+  /* Shared local/scratch buffers are reset below.  A multi-slot caller may
+   * still have a previous dispatch reading them, so retire every in-flight
+   * slot before touching shared storage.  Kernels that use neither (the
+   * skip_sm_zero / zero-local fast path) keep their overlap. */
+  if (s->local_bytes || (!s->skip_sm_zero && !ecfg->zero_sm_off)) {
+    const int wrc = launch_wait_all_locked();
+    if (wrc)
+      return wrc;
+  }
   uint8_t* karg_cpu = (uint8_t*)karg_cpu_slot(g_karg_slot);
   uint32_t ksz = s->kernarg_size;
   /* Fill padding and unused storage as guards. The completion wait and
@@ -1583,7 +1673,13 @@ int lggpu_kcd_launch_submit_raw(const uint32_t* stream, uint32_t ndwords) {
  * consumed the stream" from "the submission was rejected" instead of inferring
  * it from a zero output buffer (journal section 460). */
 uint32_t lggpu_kcd_launch_rptr(void) {
-  return (g_q.rptr_cpu != NULL) ? *g_q.rptr_cpu : 0u;
+  const bool owned = launch_lock_held();
+  if (!owned)
+    launch_lock_enter();
+  const uint32_t rptr = (g_q.rptr_cpu != NULL) ? *g_q.rptr_cpu : 0u;
+  if (!owned)
+    launch_lock_leave();
+  return rptr;
 }
 
 /* CPU pointers into the launcher's own .kd and kernarg BOs.  A replay tool

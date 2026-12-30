@@ -66,7 +66,9 @@ bool lggpu_gemv_i4(
     uint64_t y_va);
 
 /* Native Q4_K GEMV: w_q4k points to raw ggml block_q4_K rows [n][k/256] (144 B per 256 weights).
- * Requires k % 256 == 0. Optional y_va (0 = staging BO). */
+ * Requires k % 256 == 0. y_va is a hint: when non-zero, n == padded np and no K
+ * split is used, the kernel writes y_va directly; otherwise a staging BO is
+ * used and the result is copied to y. */
 bool lggpu_gemv_q4k_preferred(int64_t n, int64_t k);
 bool lggpu_gemv_q4k(
     int64_t n,
@@ -107,7 +109,9 @@ bool lggpu_gemv_q4k_multi_batch(
     const float* const* bias_list);
 
 /* Native Q6_K GEMV: w_q6k points to raw ggml block_q6_K rows [n][k/256] (210 B per 256 weights).
- * Requires k % 256 == 0. Optional y_va (0 = staging BO). */
+ * Requires k % 256 == 0. y_va is a hint: when non-zero, n == padded np and no K
+ * split is used, the kernel writes y_va directly; otherwise a staging BO is
+ * used and the result is copied to y. */
 bool lggpu_gemv_q6k_preferred(int64_t n, int64_t k);
 bool lggpu_gemv_q6k(
     int64_t n,
@@ -200,7 +204,8 @@ bool lggpu_gemm_w8a8_dequant(
     uint64_t out_va,
     bool b_cache_ok);
 
-/* W4A8 Prefill GEMM: A_f32[m, k] x (W_q4[n, k/2], w_scales[n, k/group_size]) -> out_f32[m, n] (+ bias[n]). */
+/* W4A8 Prefill GEMM: A_f32[m, k] x (W_q4[n, k/2], w_scales[n, k/group_size]) -> out_f32[m, n] (+ bias[n]).
+ * Requires group_size to be a multiple of 16 and to divide k. */
 bool lggpu_gemm_w4a8(
     int64_t m,
     int64_t n,
@@ -228,7 +233,8 @@ bool lggpu_gemm_f32(
 
 /* Extended FP32 GEMM: C_out = alpha * op(A) * op(B) + beta * C_in (+ bias).
  * Supports arbitrary lda/ldb/ldc (0 = tightly packed), A^T/B^T/C_in^T,
- * C_in == C_out aliasing, and optional B-tile LRU caching (b_cache_ok). */
+ * C_in == C_out aliasing, and optional B-tile LRU caching (b_cache_ok).
+ * A NULL c_in is treated as zero C regardless of beta. */
 bool lggpu_gemm_f32_ex(
     int64_t m,
     int64_t n,

@@ -127,9 +127,10 @@ public:
         const void* const* w_list,
         const float* x,
         float* const* y_list,
-        const float* const* bias_list) {
+        const float* const* bias_list,
+        uint64_t y_va = 0) {
         return run_multi_batch(
-            count, 1, n_list, k, w_list, x, k, y_list, n_list, bias_list);
+            count, 1, n_list, k, w_list, x, k, y_list, n_list, bias_list, y_va);
     }
 
     bool run_multi_batch(
@@ -142,7 +143,8 @@ public:
         int64_t x_stride,
         float* const* y_list,
         const int64_t* y_stride_list,
-        const float* const* bias_list) {
+        const float* const* bias_list,
+        uint64_t y_va = 0) {
         if (m <= 0 || count <= 0 || count > kQGemvMaxMulti || !n_list || !w_list || !x || !y_list) {
             return false;
         }
@@ -180,28 +182,31 @@ public:
         uint64_t w_base_va = 0;
         size_t arg1_off = 0;
         size_t arg2_off = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            const lggpu_kernel_image*& slot = (split_shift > 0u) ? img_sk_ : img_;
-            if (!slot) {
-                slot = lggpu_rt_load_kernel(
-                    split_shift > 0u ? Traits::kKernelSk : Traits::kKernel);
-                if (!slot) return false;
-            }
-            img = slot;
-            auto it = map_.find(key);
-            if (it != map_.end()) {
-                lru_.splice(lru_.begin(), lru_, it->second.lru_it);
-                w_base_va = it->second.bo->va;
-                arg1_off = it->second.arg1_off;
-                arg2_off = it->second.arg2_off;
-            }
+        /* Keep mu_ held across the cache hit and the launch: invalidate/trim
+         * callbacks take mu_ before freeing a cached BO, so releasing it here
+         * would leave w_base_va stale while the BO is unmapped.  Only the
+         * cache-miss pack path unlocks, then re-checks the map. */
+        std::unique_lock<std::mutex> lk(mu_);
+        const lggpu_kernel_image*& slot = (split_shift > 0u) ? img_sk_ : img_;
+        if (!slot) {
+            slot = lggpu_rt_load_kernel(
+                split_shift > 0u ? Traits::kKernelSk : Traits::kKernel);
+            if (!slot) return false;
+        }
+        img = slot;
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+            w_base_va = it->second.bo->va;
+            arg1_off = it->second.arg1_off;
+            arg2_off = it->second.arg2_off;
         }
 
         if (w_base_va == 0) {
             const size_t tot = Traits::packed_bytes(tiles, sbs);
             const bool prefer_vram = !lggpu_env_flag("LGGPU_NO_VRAM_PACK", false);
 
+            lk.unlock();
             lggpu_bo* bo = alloc_preferred_with_relief(tot, prefer_vram);
             if (!bo) return false;
 
@@ -217,7 +222,7 @@ public:
                 __sync_synchronize();
             }
 
-            std::lock_guard<std::mutex> lk(mu_);
+            lk.lock();
             auto it = map_.find(key);
             if (it != map_.end()) {
                 lggpu_rt_free_internal(bo);
@@ -257,7 +262,6 @@ public:
         const size_t slot_stride = lggpu_blas_align64(work_need);
         const unsigned slots_used = lggpu_blas_gemv_batch_slots(m);
 
-        std::lock_guard<std::mutex> lk(mu_);
         const size_t total_work = (m == 1) ? work_need : static_cast<size_t>(slots_used) * slot_stride;
         if (!lggpu_blas_ensure_bo(&work_bo_, &work_cap_, total_work, size_t(128u << 10), nullptr, nullptr)) {
             return false;
@@ -294,7 +298,9 @@ public:
         uint8_t* wcpu = static_cast<uint8_t*>(work_bo_->cpu);
         const uint64_t wva = work_bo_->va;
 
-        auto fill_ka_for_slice = [&](uint8_t* ka, uint64_t slice_va) {
+        const bool direct_y =
+            (m == 1 && y_va != 0 && count == 1 && n_list[0] == np && split_k == 1u);
+        auto fill_ka_for_slice = [&](uint8_t* ka, uint64_t slice_va, uint64_t y_override) {
             std::memset(ka, 0, ka_bytes);
             const uint64_t ptr_vals[8] = {
                 w_base_va,
@@ -303,7 +309,7 @@ public:
                 slice_va + xq_off,
                 slice_va + xsum_off,
                 slice_va + xd_off,
-                slice_va + y_off,
+                y_override ? y_override : (slice_va + y_off),
                 slice_va + cnt_off};
             for (uint32_t i = 0; i < 8u && i < argc; ++i) {
                 std::memcpy(ka + ptr_off[i], &ptr_vals[i], 8);
@@ -321,7 +327,9 @@ public:
             for (int i = 0; i < count; ++i) {
                 const int64_t ni = n_list[i];
                 float* dst = y_list[i] + row_idx * ys[i];
-                if (split_k == 1u) {
+                if (direct_y) {
+                    /* The kernel wrote straight into y_va; only bias is left. */
+                } else if (split_k == 1u) {
                     std::memcpy(dst, y_src + row_off, static_cast<size_t>(ni) * 4u);
                 } else {
                     const float* p0 = y_src + row_off;
@@ -352,7 +360,7 @@ public:
 
         if (m == 1) {
             uint8_t ka[512];
-            fill_ka_for_slice(ka, wva);
+            fill_ka_for_slice(ka, wva, direct_y ? y_va : 0);
             Traits::quantize_x(
                 x, sbs,
                 reinterpret_cast<uint64_t*>(wcpu + xq_off),
@@ -376,7 +384,7 @@ public:
 
         uint8_t ka_slots[LGGPU_RT_RING_SLOTS][512];
         for (unsigned s = 0; s < slots_used; ++s) {
-            fill_ka_for_slice(ka_slots[s], wva + static_cast<uint64_t>(s) * slot_stride);
+            fill_ka_for_slice(ka_slots[s], wva + static_cast<uint64_t>(s) * slot_stride, 0);
         }
 
         AsyncRingGuard ring;

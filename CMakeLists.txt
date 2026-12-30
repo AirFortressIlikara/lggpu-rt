@@ -15,6 +15,7 @@ option(LGGPU_RT_BUILD_SHARED "Build shared lggpu libraries alongside static" ON)
 option(LGGPU_RT_BUILD_TESTS "Build lggpu-rt smoke test binary" ON)
 option(LGGPU_RT_EMBED_ALL_KERNELS "Embed all .lgb kernels instead of allowlisted set" OFF)
 option(LGGPU_PACK_ENABLE_LSX "Enable LoongArch LSX SIMD in liblggpu_pack (OFF for non-LSX hosts)" ON)
+option(LGGPU_PACK_OPENMP "Enable OpenMP parallel loops in liblggpu_pack (OFF for ThreadSanitizer runs)" ON)
 
 set(LGGPU_KERNEL_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../pytorch-lg200/build-loongarch64/lggpu-kernels"
@@ -100,7 +101,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "loongarch")
 else()
     target_compile_options(lggpu_pack PRIVATE -O3 -fno-math-errno)
 endif()
-if(OpenMP_CXX_FOUND)
+if(OpenMP_CXX_FOUND AND LGGPU_PACK_OPENMP)
     target_link_libraries(lggpu_pack PUBLIC OpenMP::OpenMP_CXX)
 endif()
 

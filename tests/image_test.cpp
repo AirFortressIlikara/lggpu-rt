@@ -109,8 +109,27 @@ int test_geom_and_record() {
         std::fprintf(stderr, "FAIL: unaligned K accepted or missing reason\n");
         return 1;
     }
-    uint8_t karg[116]{};
+    uint8_t karg[124];
+    std::memset(karg, 0xAA, sizeof(karg));
     lggpu_rt_write_geom_record(karg, 16u, g.items, g.groups, 32u);
+    for (size_t i = 0; i < 16; ++i) {
+        if (karg[i] != 0xAA) {
+            std::fprintf(stderr, "FAIL: geom record wrote before rec_off\n");
+            return 1;
+        }
+    }
+    for (size_t i = 16; i < 16 + 48; ++i) {
+        if (karg[i] != 0) {
+            std::fprintf(stderr, "FAIL: geom record leading 48 bytes not zeroed\n");
+            return 1;
+        }
+    }
+    for (size_t i = 16 + 100; i < sizeof(karg); ++i) {
+        if (karg[i] != 0xAA) {
+            std::fprintf(stderr, "FAIL: geom record wrote past 100 bytes\n");
+            return 1;
+        }
+    }
     uint64_t items_rd = 0;
     uint32_t groups_rd = 0, wd_rd = 0, wg_rd = 0;
     std::memcpy(&items_rd, karg + 16 + 48, 8);

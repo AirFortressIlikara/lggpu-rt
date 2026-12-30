@@ -215,7 +215,7 @@ bool lggpu_gemv_i4(
     float* y,
     const float* bias,
     uint64_t y_va) {
-    if (!w_q4 || !scales || !x || n <= 0 || k <= 0) return false;
+    if (!w_q4 || !scales || !x || !y || n <= 0 || k <= 0) return false;
     if (lggpu_rt_init() != 0) return false;
 
     int64_t k_tier = 0, np = 0, waves = 0;

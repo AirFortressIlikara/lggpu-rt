@@ -4,6 +4,7 @@
  * lggpu_kcd.c -- KCD compute-queue layer (see lggpu_kcd.h; facts only).
  */
 #include "lggpu_kcd.h"
+#include "lggpu_kcd_launch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -576,7 +577,7 @@ static int lggpu_kcd_alloc_driver(
    * size and VA are what the CP resolves, and a launcher that allocates the
    * same buffers in a different order or size is not doing the same thing even
    * when every argument it passes is identical. */
-  if (getenv("LGGPU_KCD_ALLOC_TRACE"))
+  if (lggpu_kcd_launch_env_alloc_trace())
     fprintf(
         stderr,
         "lggpu: ALLOC va=0x%llx size=0x%llx flags=0x%08x handle=%llu\n",
@@ -755,7 +756,7 @@ int lggpu_mcs_build_direct(
    * because it adds those four groups (kernel_obj, kernarg, scratch_va,
    * private_word). ORT_LGGPU_KCD_STREAM_VENDOR=1 emits the vendor's form
    * instead, with our values in the same slots (journal section 458). */
-  if (getenv("ORT_LGGPU_KCD_STREAM_VENDOR") != NULL) {
+  if (lggpu_kcd_launch_env_stream_vendor()) {
     buf[off++] = STSCFG(0x40, 2);
     buf[off++] = (uint32_t)(d->scratch_va | (1ull << 63));
     buf[off++] = (uint32_t)((d->scratch_va | (1ull << 63)) >> 32);
@@ -793,7 +794,7 @@ int lggpu_mcs_build_direct(
    * fetched but whose shader never stores (vend_replay) produce two dumps that
    * can then be diffed field by field -- that difference is the answer to "why
    * does the shader not run" (journal section 465). */
-  if (getenv("ORT_LGGPU_KCD_DUMP_STREAM") != NULL) {
+  if (lggpu_kcd_launch_env_dump_stream()) {
     fprintf(stderr, "stream[%u]:", (unsigned)off);
     for (uint32_t i = 0; i < off; i++)
       fprintf(stderr, " %08x", buf[i]);
@@ -885,7 +886,7 @@ int lggpu_kcd_build_direct_launch(
    * scratch) stays exactly as captured, which is the one form of replication
    * that does not require knowing what those coupled fields mean (journal
    * section 669, and work/vendor-tensile/re doc section 11). */
-  const char* rp = getenv("ORT_LGGPU_KCD_RAW_PACKET");
+  const char* rp = lggpu_kcd_launch_env_raw_packet();
   if (rp != NULL && rp[0] != '\0') {
     FILE* rf = fopen(rp, "rb");
     if (rf == NULL)
@@ -917,7 +918,7 @@ int lggpu_kcd_build_direct_launch(
      knob below used to be documented as a preload count, so writing 60 into it
      claimed 60 waves per group and reset the GPU four times (journal section
      199).  It is kept, with the meaning corrected, as WAVES_PER_GROUP. */
-  const char* wp = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
+  const char* wp = lggpu_kcd_launch_env_waves_per_group();
   if (wp != NULL && wp[0] != '\0') {
     const long v = strtol(wp, NULL, 0);
     if (v > 0 && v <= 64)
@@ -929,10 +930,10 @@ int lggpu_kcd_build_direct_launch(
    * the descriptor keep different words in those two slots.  These knobs let a
    * replay send the stream's values without touching the descriptor (journal
    * section 464). */
-  const char* c30 = getenv("ORT_LGGPU_KCD_CFG30");
+  const char* c30 = lggpu_kcd_launch_env_cfg30();
   if (c30 != NULL && c30[0] != '\0')
     dp.cfg30 = (uint32_t)strtoul(c30, NULL, 0);
-  const char* c34 = getenv("ORT_LGGPU_KCD_CFG34");
+  const char* c34 = lggpu_kcd_launch_env_cfg34();
   if (c34 != NULL && c34[0] != '\0')
     dp.cfg34 = (uint32_t)strtoul(c34, NULL, 0);
   /* A captured descriptor is the payload itself: the vendor's own words carry
@@ -942,7 +943,7 @@ int lggpu_kcd_build_direct_launch(
    * that depend on where our launcher placed the code and arguments.
    * Manufacturing would overwrite exactly the fields the capture exists to
    * preserve. */
-  const char* prebuilt = getenv("ORT_LGGPU_KCD_PREBUILT_KD");
+  const char* prebuilt = lggpu_kcd_launch_env_prebuilt_kd();
   if (prebuilt != NULL && prebuilt[0] != '\0') {
     uint8_t captured[256];
     FILE* f = fopen(prebuilt, "rb");
@@ -974,7 +975,7 @@ int lggpu_kcd_build_direct_launch(
      * claim a 60-wave group and reset the GPU.  Kept behind the corrected name
      * so a future experiment can vary the wave count without re-deriving this.
      */
-    const char* wg = getenv("ORT_LGGPU_KCD_WAVES_PER_GROUP");
+    const char* wg = lggpu_kcd_launch_env_waves_per_group();
     if (wg != NULL && wg[0] != '\0') {
       const long v = strtol(wg, NULL, 0);
       if (v > 0 && v <= 64) {

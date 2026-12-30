@@ -649,6 +649,26 @@ static int test_gemv_q4k(void) {
         if (!(cos > 0.9999)) rc = 1;
     }
 
+    /* Direct y_va path: n == padded np and no K split (N=256, K=512). */
+    {
+        const int64_t Nd = 256;
+        lggpu_bo* ybo = lggpu_rt_alloc_gtt((size_t)Nd * sizeof(float), true);
+        if (!ybo) {
+            fprintf(stderr, "FAIL gemv_q4k direct-y: alloc failed\n");
+            rc = 1;
+        } else {
+            if (!lggpu_gemv_q4k(Nd, K, w0, x, (float*)ybo->cpu, b0, ybo->va)) {
+                fprintf(stderr, "FAIL gemv_q4k direct-y returned false\n");
+                rc = 1;
+            } else {
+                double cos = cosine_f32(y0_ref, (const float*)ybo->cpu, (size_t)Nd);
+                printf("gemv_q4k direct-y 256x512: cos=%.7f\n", cos);
+                if (!(cos > 0.9999)) rc = 1;
+            }
+            lggpu_rt_free(ybo);
+        }
+    }
+
     const int64_t ns[2] = {N0, N1};
     const void* ws[2] = {w0, w1};
     float* ys[2] = {y0_gpu, y1_gpu};
@@ -720,6 +740,24 @@ static int test_gemv_q6k(void) {
         double cos = cosine_f32(y_ref, y_gpu, (size_t)N);
         printf("gemv_q6k 270x512: cos=%.7f\n", cos);
         if (!(cos > 0.9999)) rc = 1;
+    }
+    {
+        const int64_t Nd = 256;
+        lggpu_bo* ybo = lggpu_rt_alloc_gtt((size_t)Nd * sizeof(float), true);
+        if (!ybo) {
+            fprintf(stderr, "FAIL gemv_q6k direct-y: alloc failed\n");
+            rc = 1;
+        } else {
+            if (!lggpu_gemv_q6k(Nd, K, w, x, (float*)ybo->cpu, bias, ybo->va)) {
+                fprintf(stderr, "FAIL gemv_q6k direct-y returned false\n");
+                rc = 1;
+            } else {
+                double cos = cosine_f32(y_ref, (const float*)ybo->cpu, (size_t)Nd);
+                printf("gemv_q6k direct-y 256x512: cos=%.7f\n", cos);
+                if (!(cos > 0.9999)) rc = 1;
+            }
+            lggpu_rt_free(ybo);
+        }
     }
     lggpu_blas_invalidate_range(w, 1);
     free(w); free(x); free(y_ref); free(y_gpu); free(bias);

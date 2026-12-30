@@ -166,12 +166,20 @@ inline bool lggpu_blas_patch_fgemm32_kmax(
     const size_t words = static_cast<size_t>(lggpu_rt_kernel_code_bytes(img)) / 4u;
     if (!code || words < 8u) return false;
     for (size_t i = 1; i + 4 < words; ++i) {
-        if (code[i - 1] == 0x40320000u &&
-            code[i + 1] == 0x547000acu &&
-            code[i + 2] == 0x7d00007cu &&
-            code[i + 3] == 0x00000014u &&
-            code[i + 4] == 0xfffffd7cu) {
+        if (code[i - 1] != 0x40320000u ||
+            code[i + 2] != 0x7d00007cu ||
+            code[i + 3] != 0x00000014u) {
+            continue;
+        }
+        // SM-staged fgemm32 kernels (gen_fgemm32_col.py --staged): bound is k_eff - 9.
+        if (code[i + 1] == 0x547000acu && code[i + 4] == 0xfffffd7cu) {
             code[i] = k_eff - 9u;
+            return true;
+        }
+        // Non-staged fgemm32 kernels (tight/col and legacy k64/k256): bound is k_eff - 5.
+        if ((code[i + 1] == 0x547000acu && code[i + 4] == 0xfffffdc5u) ||
+            (code[i + 1] == 0x54700099u && code[i + 4] == 0xfffffda9u)) {
+            code[i] = k_eff - 5u;
             return true;
         }
     }

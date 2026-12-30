@@ -482,12 +482,17 @@ void lggpu_pack_b_nk_i4_to_i8(
     int kb_stride,
     int32_t* packed,
     float* w_chunk_scale) {
+    if (!w_packed || !scales || !packed || !w_chunk_scale || group_size <= 0 ||
+        (group_size % 16) != 0 || k_src <= 0 || (k_src % group_size) != 0) {
+        return;
+    }
     const int kb_count = static_cast<int>((kc + 15) / 16);
     const int tc_end = static_cast<int>(nc_pad / 32);
     const int64_t k_bytes = k_src / 2;
     const int64_t n_groups = k_src / group_size;
     const int64_t g_start = k_off / group_size;
-    const int64_t g_end = (k_off + kc - 1) / group_size;
+    int64_t g_end = (k_off + kc - 1) / group_size;
+    if (g_end >= n_groups) g_end = n_groups - 1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (tc_end >= 4)
 #endif
@@ -516,7 +521,9 @@ void lggpu_pack_b_nk_i4_to_i8(
         }
         int64_t prev_g = -1;
         for (int kb = 0; kb < kb_count; ++kb) {
-            const int64_t cur_g = (k_off + static_cast<int64_t>(kb) * 16) / group_size;
+            int64_t cur_g = (k_off + static_cast<int64_t>(kb) * 16) / group_size;
+            if (cur_g < 0) cur_g = 0;
+            if (cur_g >= n_groups) cur_g = n_groups - 1;
             if (cur_g != prev_g) {
                 prev_g = cur_g;
                 for (int cl = 0; cl < 32; ++cl) {

@@ -339,6 +339,32 @@ void test_batch3_ops() {
     check(p_c[0] == -1.0f && p_c[5] == 1.0f && p_r[0] == 4.0f && p_e[0] == 1.0f && p_e[15] == 4.0f, "pad vals");
 }
 
+void test_im2col_stride1_overflow() {
+    /* w=2, pad_w=2, kw=6, stride=1 gives w_out=1.  The old fast path zeroed
+     * ow0=2 floats into a single-float row and walked past the buffer. */
+    const int64_t C = 1, H = 2, W = 2, KH = 1, KW = 6;
+    const int64_t PAD_H = 0, PAD_W = 2;
+    const int64_t col_elems = C * KH * KW * H;
+    std::vector<float> col(static_cast<size_t>(col_elems + 4), 12345.0f);
+    const float im[H * W] = {1.0f, 2.0f, 3.0f, 4.0f};
+    check(lggpu_im2col_f32(col.data(), im, C, H, W, KH, KW, 1, 1, PAD_H, PAD_W, 1, 1),
+          "im2col stride1 overflow case ok");
+    bool canary_ok = true;
+    for (int64_t i = 0; i < 4; ++i) {
+        if (col[static_cast<size_t>(col_elems + i)] != 12345.0f) canary_ok = false;
+    }
+    check(canary_ok, "im2col stride1 did not write past col buffer");
+    /* Only kw_i=2 and kw_i=3 overlap the 2-pixel input row. */
+    for (int64_t oh = 0; oh < H; ++oh) {
+        for (int64_t kw_i = 0; kw_i < KW; ++kw_i) {
+            const float expected =
+                (kw_i == 2) ? im[oh * W + 0] : ((kw_i == 3) ? im[oh * W + 1] : 0.0f);
+            const float got = col[static_cast<size_t>(kw_i * H + oh)];
+            if (got != expected) check(false, "im2col stride1 value mismatch");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -350,6 +376,7 @@ int main() {
     test_more_training_ops();
     test_more_cv_ops();
     test_batch3_ops();
+    test_im2col_stride1_overflow();
     if (g_failures > 0) {
         std::fprintf(stderr, "lggpu_train_cv_test: %d failure(s)\n", g_failures);
         return 1;
