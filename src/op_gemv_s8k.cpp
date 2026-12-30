@@ -108,15 +108,46 @@ void quantize_x_g64_s8k(
         const float* xp = x + sbk * 256;
         for (int g = 0; g < 4; ++g) {
             const float* gp = xp + g * 64;
+            int8_t q[64];
+            int32_t sum_q = 0;
+            float xd = 0.0f;
+#if defined(__loongarch_sx)
+            using lggpu_rt_detail::lsx_load_v4f;
+            using lggpu_rt_detail::lsx_v4f;
+            using lggpu_rt_detail::lsx_v4i;
+            constexpr lsx_v4i kAbsMask = {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff};
+            lsx_v4f vmax0 = {0.f, 0.f, 0.f, 0.f};
+            lsx_v4f vmax1 = {0.f, 0.f, 0.f, 0.f};
+            for (int j = 0; j < 64; j += 8) {
+                lsx_v4f v0 = reinterpret_cast<lsx_v4f>(reinterpret_cast<lsx_v4i>(lsx_load_v4f(gp + j)) & kAbsMask);
+                lsx_v4f v1 = reinterpret_cast<lsx_v4f>(reinterpret_cast<lsx_v4i>(lsx_load_v4f(gp + j + 4)) & kAbsMask);
+                vmax0 = reinterpret_cast<lsx_v4f>(__lsx_vfmax_s(reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(v0)));
+                vmax1 = reinterpret_cast<lsx_v4f>(__lsx_vfmax_s(reinterpret_cast<__m128>(vmax1), reinterpret_cast<__m128>(v1)));
+            }
+            lsx_v4f vm = reinterpret_cast<lsx_v4f>(
+                __lsx_vfmax_s(reinterpret_cast<__m128>(vmax0), reinterpret_cast<__m128>(vmax1)));
+            const float amax = std::max(std::max(vm[0], vm[1]), std::max(vm[2], vm[3]));
+            xd = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const lsx_v4f inv_v = {inv, inv, inv, inv};
+            int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            const lggpu_rt_detail::q8k_16 b0 = lggpu_rt_detail::q8k_quant16(gp + 0, inv_v, &s0);
+            const lggpu_rt_detail::q8k_16 b1 = lggpu_rt_detail::q8k_quant16(gp + 16, inv_v, &s1);
+            const lggpu_rt_detail::q8k_16 b2 = lggpu_rt_detail::q8k_quant16(gp + 32, inv_v, &s2);
+            const lggpu_rt_detail::q8k_16 b3 = lggpu_rt_detail::q8k_quant16(gp + 48, inv_v, &s3);
+            sum_q = (s0 + s1) + (s2 + s3);
+            std::memcpy(q + 0, &b0, 16);
+            std::memcpy(q + 16, &b1, 16);
+            std::memcpy(q + 32, &b2, 16);
+            std::memcpy(q + 48, &b3, 16);
+#else
             float amax = 0.0f;
             for (int i = 0; i < 64; ++i) {
                 const float v = std::fabs(gp[i]);
                 if (v > amax) amax = v;
             }
-            const float xd = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+            xd = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
             const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            int8_t q[64];
-            int32_t sum_q = 0;
             for (int i = 0; i < 64; ++i) {
                 long qi = std::lrintf(gp[i] * inv);
                 if (qi > 127) qi = 127;
@@ -125,6 +156,7 @@ void quantize_x_g64_s8k(
                 q[i] = q8;
                 sum_q += q8;
             }
+#endif
 
             const size_t si = (static_cast<size_t>(sbk) * 4u + static_cast<size_t>(g)) * 2u;
             xsd[si + 0] = -128.0f * (static_cast<float>(sum_q) * xd);
