@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -1016,43 +1017,10 @@ bool lggpu_attn_prefill_w8a8(
         return false;
     }
     const int64_t group = n_q_heads / n_kv_heads;
-    const int64_t m_grp = group * seq;
-
-    thread_local std::vector<float> q_grp, k_f32, v_f32, scores, o_grp, mask_f32;
-    thread_local std::vector<int8_t> k_i8, v_i8;
-    thread_local std::vector<float> k_sc, v_sc;
-    q_grp.resize(static_cast<size_t>(m_grp * head_dim));
-    k_f32.resize(static_cast<size_t>(n_kv * head_dim));
-    v_f32.resize(static_cast<size_t>(n_kv * head_dim));
-    scores.resize(static_cast<size_t>(m_grp * n_kv));
-    o_grp.resize(static_cast<size_t>(m_grp * head_dim));
-    k_i8.resize(static_cast<size_t>(n_kv * head_dim));
-    v_i8.resize(static_cast<size_t>(head_dim * n_kv));
-    k_sc.resize(static_cast<size_t>(n_kv));
-    v_sc.resize(static_cast<size_t>(head_dim));
-    if (mask_f16) mask_f32.resize(static_cast<size_t>(seq * n_kv));
-
-    // Capture raw pointers before OpenMP parallel regions (worker threads have
-    // their own empty thread_local vector instances).
-    float* q_grp_p = q_grp.data();
-    float* k_f32_p = k_f32.data();
-    float* v_f32_p = v_f32.data();
-    float* scores_p = scores.data();
-    float* o_grp_p = o_grp.data();
-    int8_t* k_i8_p = k_i8.data();
-    int8_t* v_i8_p = v_i8.data();
-    float* k_sc_p = k_sc.data();
-    float* v_sc_p = v_sc.data();
-    float* mask_f32_p = mask_f16 ? mask_f32.data() : nullptr;
-
-    const char* q_bytes = reinterpret_cast<const char*>(q);
-    const char* k_bytes = reinterpret_cast<const char*>(k);
-    const char* v_bytes = reinterpret_cast<const char*>(v);
-    const char* m_bytes = reinterpret_cast<const char*>(mask_f16);
-    char* o_bytes = reinterpret_cast<char*>(out);
 
     // Detect standard lower-triangular F16 causal mask (0x0000 on t<=qp, 0xfc00 on t>qp).
-    // Cuts softmax/mask/exp work in half and skips full F16->F32 mask conversion.
+    // Cuts softmax/mask/exp work in half, skips full F16->F32 mask conversion, and enables
+    // causal Q-block tiling (each block q0..q0+qb only attends to K/V[0..q0+qb)).
     bool is_causal = false;
     if (mask_f16 && seq == n_kv) {
         is_causal = true;
@@ -1070,7 +1038,51 @@ bool lggpu_attn_prefill_w8a8(
         }
     }
 
-    if (mask_f32_p && !is_causal) {
+    int64_t q_blk = seq;
+    if (is_causal && seq >= 256) {
+        q_blk = 128;
+        if (const char* env = std::getenv("LGGPU_ATTN_QBLK")) {
+            const long long v = std::strtoll(env, nullptr, 10);
+            if (v == 0) q_blk = seq;
+            else if (v >= 64) q_blk = std::min<int64_t>(seq, static_cast<int64_t>(v));
+        }
+    }
+    const int64_t m_grp_max = group * q_blk;
+
+    thread_local std::vector<float> q_grp, k_f32, v_f32, scores, o_grp, mask_f32;
+    thread_local std::vector<int8_t> k_i8, v_i8;
+    thread_local std::vector<float> k_sc, v_sc;
+    q_grp.resize(static_cast<size_t>(m_grp_max * head_dim));
+    k_f32.resize(static_cast<size_t>(n_kv * head_dim));
+    v_f32.resize(static_cast<size_t>(n_kv * head_dim));
+    scores.resize(static_cast<size_t>(m_grp_max * n_kv));
+    o_grp.resize(static_cast<size_t>(m_grp_max * head_dim));
+    k_i8.resize(static_cast<size_t>(n_kv * head_dim));
+    v_i8.resize(static_cast<size_t>(head_dim * n_kv));
+    k_sc.resize(static_cast<size_t>(n_kv));
+    v_sc.resize(static_cast<size_t>(head_dim));
+    if (mask_f16 && !is_causal) mask_f32.resize(static_cast<size_t>(seq * n_kv));
+
+    // Capture raw pointers before OpenMP parallel regions (worker threads have
+    // their own empty thread_local vector instances).
+    float* q_grp_p = q_grp.data();
+    float* k_f32_p = k_f32.data();
+    float* v_f32_p = v_f32.data();
+    float* scores_p = scores.data();
+    float* o_grp_p = o_grp.data();
+    int8_t* k_i8_p = k_i8.data();
+    int8_t* v_i8_p = v_i8.data();
+    float* k_sc_p = k_sc.data();
+    float* v_sc_p = v_sc.data();
+    float* mask_f32_p = (mask_f16 && !is_causal) ? mask_f32.data() : nullptr;
+
+    const char* q_bytes = reinterpret_cast<const char*>(q);
+    const char* k_bytes = reinterpret_cast<const char*>(k);
+    const char* v_bytes = reinterpret_cast<const char*>(v);
+    const char* m_bytes = reinterpret_cast<const char*>(mask_f16);
+    char* o_bytes = reinterpret_cast<char*>(out);
+
+    if (mask_f32_p) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1082,16 +1094,6 @@ bool lggpu_attn_prefill_w8a8(
 
     for (int64_t g = 0; g < n_kv_heads; ++g) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) collapse(2)
-#endif
-        for (int64_t hl = 0; hl < group; ++hl) {
-            for (int64_t qp = 0; qp < seq; ++qp) {
-                const int64_t h = g * group + hl;
-                const char* qr = q_bytes + static_cast<size_t>(qp) * q_nb1 + static_cast<size_t>(h) * q_nb2;
-                std::memcpy(q_grp_p + (hl * seq + qp) * head_dim, qr, static_cast<size_t>(head_dim) * sizeof(float));
-            }
-        }
-#ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
         for (int64_t t = 0; t < n_kv; ++t) {
@@ -1101,95 +1103,6 @@ bool lggpu_attn_prefill_w8a8(
         }
         lggpu_quant_rowwise_f32_i8(k_f32_p, k_i8_p, k_sc_p, n_kv, head_dim);
 
-        if (!lggpu_gemm_w8a8_ex(
-                m_grp, n_kv, head_dim, q_grp_p, k_i8_p, k_sc_p, scores_p, nullptr, 0, false, false)) {
-            return false;
-        }
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for (int64_t r = 0; r < m_grp; ++r) {
-            const int64_t qp = r % seq;
-            float* row = scores_p + r * n_kv;
-            const int64_t len = is_causal ? (qp + 1) : n_kv;
-            const float* mrow = (mask_f32_p && !is_causal) ? (mask_f32_p + qp * n_kv) : nullptr;
-            float mx = -1e38f;
-            if (mrow) {
-                int64_t t = 0;
-#if defined(__loongarch_sx)
-                const __m128 vscale = attn_splat_f32(scale);
-                __m128 vmx = attn_splat_f32(-1e38f);
-                for (; t + 3 < len; t += 4) {
-                    const __m128 sv = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
-                    const __m128 val = __lsx_vfadd_s(sv, attn_ld_f32(mrow + t));
-                    __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
-                    vmx = __lsx_vfmax_s(vmx, val);
-                }
-                __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
-                t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
-                __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
-#endif
-                for (; t < len; ++t) {
-                    const float val = row[t] * scale + mrow[t];
-                    row[t] = val;
-                    if (val > mx) mx = val;
-                }
-            } else {
-                int64_t t = 0;
-#if defined(__loongarch_sx)
-                const __m128 vscale = attn_splat_f32(scale);
-                __m128 vmx = attn_splat_f32(-1e38f);
-                for (; t + 3 < len; t += 4) {
-                    const __m128 val = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
-                    __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
-                    vmx = __lsx_vfmax_s(vmx, val);
-                }
-                __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
-                t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
-                __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
-#endif
-                for (; t < len; ++t) {
-                    const float val = row[t] * scale;
-                    row[t] = val;
-                    if (val > mx) mx = val;
-                }
-            }
-            float sum = 0.0f;
-            int64_t t = 0;
-#if defined(__loongarch_sx)
-            const __m128 vmx = attn_splat_f32(mx);
-            const __m128 vclamp = attn_splat_f32(-80.0f);
-            __m128 vsum = attn_splat_f32(0.0f);
-            for (; t + 3 < len; t += 4) {
-                const __m128 e = fa_lsx_expf(__lsx_vfmax_s(__lsx_vfsub_s(attn_ld_f32(row + t), vmx), vclamp));
-                __lsx_vst(reinterpret_cast<__m128i>(e), row + t, 0);
-                vsum = __lsx_vfadd_s(vsum, e);
-            }
-            __m128 t0 = __lsx_vfadd_s(vsum, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vsum), 0x0E)));
-            t0 = __lsx_vfadd_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
-            __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &sum, 0, 0);
-#endif
-            for (; t < len; ++t) {
-                const float d = row[t] - mx;
-                const float e = (d > -80.0f) ? std::exp(d) : 0.0f;
-                row[t] = e;
-                sum += e;
-            }
-            const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
-            t = 0;
-#if defined(__loongarch_sx)
-            const __m128 vinv = attn_splat_f32(inv);
-            for (; t + 3 < len; t += 4) {
-                __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfmul_s(attn_ld_f32(row + t), vinv)), row + t, 0);
-            }
-#endif
-            for (; t < len; ++t) row[t] *= inv;
-            if (len < n_kv) {
-                std::memset(row + len, 0, static_cast<size_t>(n_kv - len) * sizeof(float));
-            }
-        }
-
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1198,113 +1111,227 @@ bool lggpu_attn_prefill_w8a8(
                 v_bytes + static_cast<size_t>(t) * v_nb1 + static_cast<size_t>(g) * v_nb2,
                 v_f32_p + t * head_dim, head_dim, v_is_f16);
         }
-        // Contiguous-read LSX column amax (avoids 512 B stride L1 misses).
-        std::vector<float> v_amax(static_cast<size_t>(head_dim), 0.0f);
-#if defined(__loongarch_sx)
-        const __m128i abs_mask = __lsx_vreplgr2vr_w(0x7fffffff);
-        for (int64_t t = 0; t < n_kv; ++t) {
-            const float* vr = v_f32_p + t * head_dim;
-            for (int64_t d = 0; d < head_dim; d += 4) {
-                const __m128 av = reinterpret_cast<__m128>(
-                    __lsx_vand_v(reinterpret_cast<__m128i>(attn_ld_f32(vr + d)), abs_mask));
-                const __m128 mx = __lsx_vfmax_s(attn_ld_f32(v_amax.data() + d), av);
-                __lsx_vst(reinterpret_cast<__m128i>(mx), v_amax.data() + d, 0);
-            }
-        }
-#else
-        for (int64_t t = 0; t < n_kv; ++t) {
-            const float* vr = v_f32_p + t * head_dim;
-            for (int64_t d = 0; d < head_dim; ++d) {
-                const float a = std::fabs(vr[d]);
-                if (a > v_amax[static_cast<size_t>(d)]) v_amax[static_cast<size_t>(d)] = a;
-            }
-        }
-#endif
-        std::vector<float> v_inv(static_cast<size_t>(head_dim));
-        for (int64_t d = 0; d < head_dim; ++d) {
-            const float amax = v_amax[static_cast<size_t>(d)];
-            const float sc = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
-            v_sc_p[d] = sc;
-            v_inv[static_cast<size_t>(d)] = 1.0f / sc;
-        }
-        const float* v_inv_p = v_inv.data();
-        // Contiguous-read LSX 4x4-tile transpose-quantize into v_i8[head_dim, n_kv].
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static)
-#endif
-        for (int64_t d = 0; d < head_dim; d += 4) {
-#if defined(__loongarch_sx)
-            const __m128 inv_v = attn_ld_f32(v_inv_p + d);
-            const __m128i kmin = __lsx_vreplgr2vr_w(-127);
-            const __m128i kmax = __lsx_vreplgr2vr_w(127);
-            int8_t* r0 = v_i8_p + (d + 0) * n_kv;
-            int8_t* r1 = v_i8_p + (d + 1) * n_kv;
-            int8_t* r2 = v_i8_p + (d + 2) * n_kv;
-            int8_t* r3 = v_i8_p + (d + 3) * n_kv;
-            int64_t t = 0;
-            for (; t + 3 < n_kv; t += 4) {
-                auto q4 = [&](int64_t row) -> __m128i {
-                    const __m128 vv = __lsx_vfmul_s(attn_ld_f32(v_f32_p + row * head_dim + d), inv_v);
-                    const __m128i qi = __lsx_vftint_w_s(vv);
-                    return __lsx_vmax_w(kmin, __lsx_vmin_w(kmax, qi));
-                };
-                const __m128i q0 = q4(t + 0);
-                const __m128i q1 = q4(t + 1);
-                const __m128i q2 = q4(t + 2);
-                const __m128i q3 = q4(t + 3);
-                const __m128i a0 = __lsx_vilvl_w(q1, q0);
-                const __m128i a1 = __lsx_vilvh_w(q1, q0);
-                const __m128i a2 = __lsx_vilvl_w(q3, q2);
-                const __m128i a3 = __lsx_vilvh_w(q3, q2);
-                auto pack4b = [](const __m128i x) -> int32_t {
-                    const __m128i h = __lsx_vpickev_h(x, x);
-                    const __m128i b = __lsx_vpickev_b(h, h);
-                    return __lsx_vpickve2gr_w(b, 0);
-                };
-                const int32_t w0 = pack4b(__lsx_vilvl_d(a2, a0));
-                const int32_t w1 = pack4b(__lsx_vilvh_d(a2, a0));
-                const int32_t w2 = pack4b(__lsx_vilvl_d(a3, a1));
-                const int32_t w3 = pack4b(__lsx_vilvh_d(a3, a1));
-                std::memcpy(r0 + t, &w0, 4);
-                std::memcpy(r1 + t, &w1, 4);
-                std::memcpy(r2 + t, &w2, 4);
-                std::memcpy(r3 + t, &w3, 4);
-            }
-            for (; t < n_kv; ++t) {
-                for (int64_t dd = 0; dd < 4; ++dd) {
-                    int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * v_inv_p[d + dd]));
-                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
-                    v_i8_p[(d + dd) * n_kv + t] = static_cast<int8_t>(qv);
-                }
-            }
-#else
-            for (int64_t dd = 0; dd < 4; ++dd) {
-                int8_t* dst_r = v_i8_p + (d + dd) * n_kv;
-                const float inv = v_inv_p[d + dd];
-                for (int64_t t = 0; t < n_kv; ++t) {
-                    int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * inv));
-                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
-                    dst_r[t] = static_cast<int8_t>(qv);
-                }
-            }
-#endif
-        }
 
-        // Skip outlier guard for P*V: softmax probabilities in [0,1] are bounded
-        // and naturally peaked on causal rows.
-        if (!lggpu_gemm_w8a8_ex(
-                m_grp, head_dim, n_kv, scores_p, v_i8_p, v_sc_p, o_grp_p, nullptr, 0, false, true)) {
-            return false;
-        }
+        std::vector<float> v_amax(static_cast<size_t>(head_dim), 0.0f);
+        std::vector<float> v_inv(static_cast<size_t>(head_dim));
+        int64_t prev_kv_end = 0;
+
+        for (int64_t q0 = 0; q0 < seq; q0 += q_blk) {
+            const int64_t qb = std::min<int64_t>(q_blk, seq - q0);
+            const int64_t kv_end = is_causal ? std::min<int64_t>(n_kv, q0 + qb) : n_kv;
+            const int64_t m_grp = group * qb;
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) collapse(2)
 #endif
-        for (int64_t hl = 0; hl < group; ++hl) {
-            for (int64_t qp = 0; qp < seq; ++qp) {
-                const int64_t h = g * group + hl;
-                char* dr = o_bytes + static_cast<size_t>(h) * out_nb1 + static_cast<size_t>(qp) * out_nb2;
-                std::memcpy(dr, o_grp_p + (hl * seq + qp) * head_dim, static_cast<size_t>(head_dim) * sizeof(float));
+            for (int64_t hl = 0; hl < group; ++hl) {
+                for (int64_t i = 0; i < qb; ++i) {
+                    const int64_t h = g * group + hl;
+                    const int64_t qp = q0 + i;
+                    const char* qr = q_bytes + static_cast<size_t>(qp) * q_nb1 + static_cast<size_t>(h) * q_nb2;
+                    std::memcpy(q_grp_p + (hl * qb + i) * head_dim, qr, static_cast<size_t>(head_dim) * sizeof(float));
+                }
+            }
+
+            if (!lggpu_gemm_w8a8_ex(
+                    m_grp, kv_end, head_dim, q_grp_p, k_i8_p, k_sc_p, scores_p, nullptr, 0, false, false)) {
+                return false;
+            }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int64_t r = 0; r < m_grp; ++r) {
+                const int64_t qp = q0 + (r % qb);
+                float* row = scores_p + r * kv_end;
+                const int64_t len = is_causal ? std::min<int64_t>(kv_end, qp + 1) : kv_end;
+                const float* mrow = mask_f32_p ? (mask_f32_p + qp * n_kv) : nullptr;
+                float mx = -1e38f;
+                if (mrow) {
+                    int64_t t = 0;
+#if defined(__loongarch_sx)
+                    const __m128 vscale = attn_splat_f32(scale);
+                    __m128 vmx = attn_splat_f32(-1e38f);
+                    for (; t + 3 < len; t += 4) {
+                        const __m128 sv = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
+                        const __m128 val = __lsx_vfadd_s(sv, attn_ld_f32(mrow + t));
+                        __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
+                        vmx = __lsx_vfmax_s(vmx, val);
+                    }
+                    __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
+                    t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+                    __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
+#endif
+                    for (; t < len; ++t) {
+                        const float val = row[t] * scale + mrow[t];
+                        row[t] = val;
+                        if (val > mx) mx = val;
+                    }
+                } else {
+                    int64_t t = 0;
+#if defined(__loongarch_sx)
+                    const __m128 vscale = attn_splat_f32(scale);
+                    __m128 vmx = attn_splat_f32(-1e38f);
+                    for (; t + 3 < len; t += 4) {
+                        const __m128 val = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
+                        __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
+                        vmx = __lsx_vfmax_s(vmx, val);
+                    }
+                    __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
+                    t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+                    __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
+#endif
+                    for (; t < len; ++t) {
+                        const float val = row[t] * scale;
+                        row[t] = val;
+                        if (val > mx) mx = val;
+                    }
+                }
+                float sum = 0.0f;
+                int64_t t = 0;
+#if defined(__loongarch_sx)
+                const __m128 vmx = attn_splat_f32(mx);
+                const __m128 vclamp = attn_splat_f32(-80.0f);
+                __m128 vsum = attn_splat_f32(0.0f);
+                for (; t + 3 < len; t += 4) {
+                    const __m128 e = fa_lsx_expf(__lsx_vfmax_s(__lsx_vfsub_s(attn_ld_f32(row + t), vmx), vclamp));
+                    __lsx_vst(reinterpret_cast<__m128i>(e), row + t, 0);
+                    vsum = __lsx_vfadd_s(vsum, e);
+                }
+                __m128 t0 = __lsx_vfadd_s(vsum, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vsum), 0x0E)));
+                t0 = __lsx_vfadd_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+                __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &sum, 0, 0);
+#endif
+                for (; t < len; ++t) {
+                    const float d = row[t] - mx;
+                    const float e = (d > -80.0f) ? std::exp(d) : 0.0f;
+                    row[t] = e;
+                    sum += e;
+                }
+                const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+                t = 0;
+#if defined(__loongarch_sx)
+                const __m128 vinv = attn_splat_f32(inv);
+                for (; t + 3 < len; t += 4) {
+                    __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfmul_s(attn_ld_f32(row + t), vinv)), row + t, 0);
+                }
+#endif
+                for (; t < len; ++t) row[t] *= inv;
+                if (len < kv_end) {
+                    std::memset(row + len, 0, static_cast<size_t>(kv_end - len) * sizeof(float));
+                }
+            }
+
+            // Incremental contiguous-read LSX column amax (scans each V row once per head).
+#if defined(__loongarch_sx)
+            const __m128i abs_mask = __lsx_vreplgr2vr_w(0x7fffffff);
+            for (int64_t t = prev_kv_end; t < kv_end; ++t) {
+                const float* vr = v_f32_p + t * head_dim;
+                for (int64_t d = 0; d < head_dim; d += 4) {
+                    const __m128 av = reinterpret_cast<__m128>(
+                        __lsx_vand_v(reinterpret_cast<__m128i>(attn_ld_f32(vr + d)), abs_mask));
+                    const __m128 mx = __lsx_vfmax_s(attn_ld_f32(v_amax.data() + d), av);
+                    __lsx_vst(reinterpret_cast<__m128i>(mx), v_amax.data() + d, 0);
+                }
+            }
+#else
+            for (int64_t t = prev_kv_end; t < kv_end; ++t) {
+                const float* vr = v_f32_p + t * head_dim;
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    const float a = std::fabs(vr[d]);
+                    if (a > v_amax[static_cast<size_t>(d)]) v_amax[static_cast<size_t>(d)] = a;
+                }
+            }
+#endif
+            prev_kv_end = kv_end;
+
+            for (int64_t d = 0; d < head_dim; ++d) {
+                const float amax = v_amax[static_cast<size_t>(d)];
+                const float sc = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
+                v_sc_p[d] = sc;
+                v_inv[static_cast<size_t>(d)] = 1.0f / sc;
+            }
+            const float* v_inv_p = v_inv.data();
+
+            // Contiguous-read LSX 4x4-tile transpose-quantize into v_i8[head_dim, kv_end].
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+            for (int64_t d = 0; d < head_dim; d += 4) {
+#if defined(__loongarch_sx)
+                const __m128 inv_v = attn_ld_f32(v_inv_p + d);
+                const __m128i kmin = __lsx_vreplgr2vr_w(-127);
+                const __m128i kmax = __lsx_vreplgr2vr_w(127);
+                int8_t* r0 = v_i8_p + (d + 0) * kv_end;
+                int8_t* r1 = v_i8_p + (d + 1) * kv_end;
+                int8_t* r2 = v_i8_p + (d + 2) * kv_end;
+                int8_t* r3 = v_i8_p + (d + 3) * kv_end;
+                int64_t t = 0;
+                for (; t + 3 < kv_end; t += 4) {
+                    auto q4 = [&](int64_t row) -> __m128i {
+                        const __m128 vv = __lsx_vfmul_s(attn_ld_f32(v_f32_p + row * head_dim + d), inv_v);
+                        const __m128i qi = __lsx_vftint_w_s(vv);
+                        return __lsx_vmax_w(kmin, __lsx_vmin_w(kmax, qi));
+                    };
+                    const __m128i q0 = q4(t + 0);
+                    const __m128i q1 = q4(t + 1);
+                    const __m128i q2 = q4(t + 2);
+                    const __m128i q3 = q4(t + 3);
+                    const __m128i a0 = __lsx_vilvl_w(q1, q0);
+                    const __m128i a1 = __lsx_vilvh_w(q1, q0);
+                    const __m128i a2 = __lsx_vilvl_w(q3, q2);
+                    const __m128i a3 = __lsx_vilvh_w(q3, q2);
+                    auto pack4b = [](const __m128i x) -> int32_t {
+                        const __m128i h = __lsx_vpickev_h(x, x);
+                        const __m128i b = __lsx_vpickev_b(h, h);
+                        return __lsx_vpickve2gr_w(b, 0);
+                    };
+                    const int32_t w0 = pack4b(__lsx_vilvl_d(a2, a0));
+                    const int32_t w1 = pack4b(__lsx_vilvh_d(a2, a0));
+                    const int32_t w2 = pack4b(__lsx_vilvl_d(a3, a1));
+                    const int32_t w3 = pack4b(__lsx_vilvh_d(a3, a1));
+                    std::memcpy(r0 + t, &w0, 4);
+                    std::memcpy(r1 + t, &w1, 4);
+                    std::memcpy(r2 + t, &w2, 4);
+                    std::memcpy(r3 + t, &w3, 4);
+                }
+                for (; t < kv_end; ++t) {
+                    for (int64_t dd = 0; dd < 4; ++dd) {
+                        int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * v_inv_p[d + dd]));
+                        qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                        v_i8_p[(d + dd) * kv_end + t] = static_cast<int8_t>(qv);
+                    }
+                }
+#else
+                for (int64_t dd = 0; dd < 4; ++dd) {
+                    int8_t* dst_r = v_i8_p + (d + dd) * kv_end;
+                    const float inv = v_inv_p[d + dd];
+                    for (int64_t t = 0; t < kv_end; ++t) {
+                        int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * inv));
+                        qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                        dst_r[t] = static_cast<int8_t>(qv);
+                    }
+                }
+#endif
+            }
+
+            // Skip outlier guard for P*V: softmax probabilities in [0,1] are bounded
+            // and naturally peaked on causal rows.
+            if (!lggpu_gemm_w8a8_ex(
+                    m_grp, head_dim, kv_end, scores_p, v_i8_p, v_sc_p, o_grp_p, nullptr, 0, false, true)) {
+                return false;
+            }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) collapse(2)
+#endif
+            for (int64_t hl = 0; hl < group; ++hl) {
+                for (int64_t i = 0; i < qb; ++i) {
+                    const int64_t h = g * group + hl;
+                    const int64_t qp = q0 + i;
+                    char* dr = o_bytes + static_cast<size_t>(h) * out_nb1 + static_cast<size_t>(qp) * out_nb2;
+                    std::memcpy(dr, o_grp_p + (hl * qb + i) * head_dim, static_cast<size_t>(head_dim) * sizeof(float));
+                }
             }
         }
     }
