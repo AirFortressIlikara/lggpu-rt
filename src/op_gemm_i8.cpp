@@ -815,7 +815,7 @@ bool gemm_w8a8_impl(
 
     if (!lggpu::rt::gemm::run_w8a8_prefill<LGGPU_RT_RING_SLOTS>(
             m, n, k, q_a_ptr, a_scale_ptr, w_scale, bias, out_f32, out_va,
-            lggpu_blas_gemm_slots(4), false, f32_epi_enabled(), compute_scale_inline, ops, ring)) {
+            lggpu_blas_gemm_slots(1), false, f32_epi_enabled(), compute_scale_inline, ops, ring)) {
         return false;
     }
     if (w_scale_ready && compute_scale_inline) {
@@ -1160,7 +1160,7 @@ bool lggpu_gemm_w4a8(
     };
     RtW4A8Ops w4_ops{ring, m, n, group_size, a_f32, w_q4, w_scales, bias, out_f32, b_cache_ok};
     return lggpu::rt::gemm::run_gemm32_prefill<LGGPU_RT_RING_SLOTS>(
-        m, n, k, group_size, 0, out_f32, out_va, lggpu_blas_gemm_slots(4),
+        m, n, k, group_size, 0, out_f32, out_va, lggpu_blas_gemm_slots(1),
         false, f32_epi_enabled(), false, w4_ops, ring);
 }
 
