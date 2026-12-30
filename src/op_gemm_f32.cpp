@@ -463,7 +463,7 @@ bool run_fgemm32_core(
     const int64_t row_blocks64 = m_pad / 64;
     if (row_blocks64 > 1024) return false;
     const int64_t max_n_blocks = std::max<int64_t>(1, 1024 / row_blocks64);
-    const int64_t n_tile_max = max_n_blocks * 64;
+    const int64_t n_tile_max = std::min<int64_t>(max_n_blocks * 64, 2048);
 
     std::lock_guard<std::mutex> lk(g_f32.mu);
     lggpu_rt_detail::AsyncRingGuard ring;
