@@ -1051,7 +1051,26 @@ bool lggpu_attn_prefill_w8a8(
     const char* m_bytes = reinterpret_cast<const char*>(mask_f16);
     char* o_bytes = reinterpret_cast<char*>(out);
 
-    if (mask_f32_p) {
+    // Detect standard lower-triangular F16 causal mask (0x0000 on t<=qp, 0xfc00 on t>qp).
+    // Cuts softmax/mask/exp work in half and skips full F16->F32 mask conversion.
+    bool is_causal = false;
+    if (mask_f16 && seq == n_kv) {
+        is_causal = true;
+        const size_t stride_e = mask_nb1 / sizeof(uint16_t);
+        if ((mask_nb1 % sizeof(uint16_t)) != 0) {
+            is_causal = false;
+        } else {
+            for (int64_t qp = 0; qp < seq && is_causal; ++qp) {
+                const uint16_t* mr = mask_f16 + static_cast<size_t>(qp) * stride_e;
+                if (mr[qp] != 0x0000u || (qp + 1 < seq && mr[qp + 1] != 0xfc00u) ||
+                    (qp > 0 && mr[0] != 0x0000u) || (qp + 1 < seq && mr[seq - 1] != 0xfc00u)) {
+                    is_causal = false;
+                }
+            }
+        }
+    }
+
+    if (mask_f32_p && !is_causal) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -1093,14 +1112,15 @@ bool lggpu_attn_prefill_w8a8(
         for (int64_t r = 0; r < m_grp; ++r) {
             const int64_t qp = r % seq;
             float* row = scores_p + r * n_kv;
-            const float* mrow = mask_f32_p ? (mask_f32_p + qp * n_kv) : nullptr;
+            const int64_t len = is_causal ? (qp + 1) : n_kv;
+            const float* mrow = (mask_f32_p && !is_causal) ? (mask_f32_p + qp * n_kv) : nullptr;
             float mx = -1e38f;
             if (mrow) {
                 int64_t t = 0;
 #if defined(__loongarch_sx)
                 const __m128 vscale = attn_splat_f32(scale);
                 __m128 vmx = attn_splat_f32(-1e38f);
-                for (; t + 3 < n_kv; t += 4) {
+                for (; t + 3 < len; t += 4) {
                     const __m128 sv = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
                     const __m128 val = __lsx_vfadd_s(sv, attn_ld_f32(mrow + t));
                     __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
@@ -1110,13 +1130,26 @@ bool lggpu_attn_prefill_w8a8(
                 t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
                 __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
 #endif
-                for (; t < n_kv; ++t) {
+                for (; t < len; ++t) {
                     const float val = row[t] * scale + mrow[t];
                     row[t] = val;
                     if (val > mx) mx = val;
                 }
             } else {
-                for (int64_t t = 0; t < n_kv; ++t) {
+                int64_t t = 0;
+#if defined(__loongarch_sx)
+                const __m128 vscale = attn_splat_f32(scale);
+                __m128 vmx = attn_splat_f32(-1e38f);
+                for (; t + 3 < len; t += 4) {
+                    const __m128 val = __lsx_vfmul_s(attn_ld_f32(row + t), vscale);
+                    __lsx_vst(reinterpret_cast<__m128i>(val), row + t, 0);
+                    vmx = __lsx_vfmax_s(vmx, val);
+                }
+                __m128 t0 = __lsx_vfmax_s(vmx, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(vmx), 0x0E)));
+                t0 = __lsx_vfmax_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
+                __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &mx, 0, 0);
+#endif
+                for (; t < len; ++t) {
                     const float val = row[t] * scale;
                     row[t] = val;
                     if (val > mx) mx = val;
@@ -1128,7 +1161,7 @@ bool lggpu_attn_prefill_w8a8(
             const __m128 vmx = attn_splat_f32(mx);
             const __m128 vclamp = attn_splat_f32(-80.0f);
             __m128 vsum = attn_splat_f32(0.0f);
-            for (; t + 3 < n_kv; t += 4) {
+            for (; t + 3 < len; t += 4) {
                 const __m128 e = fa_lsx_expf(__lsx_vfmax_s(__lsx_vfsub_s(attn_ld_f32(row + t), vmx), vclamp));
                 __lsx_vst(reinterpret_cast<__m128i>(e), row + t, 0);
                 vsum = __lsx_vfadd_s(vsum, e);
@@ -1137,7 +1170,7 @@ bool lggpu_attn_prefill_w8a8(
             t0 = __lsx_vfadd_s(t0, reinterpret_cast<__m128>(__lsx_vshuf4i_w(reinterpret_cast<__m128i>(t0), 0x01)));
             __lsx_vstelm_w(reinterpret_cast<__m128i>(t0), &sum, 0, 0);
 #endif
-            for (; t < n_kv; ++t) {
+            for (; t < len; ++t) {
                 const float d = row[t] - mx;
                 const float e = (d > -80.0f) ? std::exp(d) : 0.0f;
                 row[t] = e;
@@ -1147,11 +1180,14 @@ bool lggpu_attn_prefill_w8a8(
             t = 0;
 #if defined(__loongarch_sx)
             const __m128 vinv = attn_splat_f32(inv);
-            for (; t + 3 < n_kv; t += 4) {
+            for (; t + 3 < len; t += 4) {
                 __lsx_vst(reinterpret_cast<__m128i>(__lsx_vfmul_s(attn_ld_f32(row + t), vinv)), row + t, 0);
             }
 #endif
-            for (; t < n_kv; ++t) row[t] *= inv;
+            for (; t < len; ++t) row[t] *= inv;
+            if (len < n_kv) {
+                std::memset(row + len, 0, static_cast<size_t>(n_kv - len) * sizeof(float));
+            }
         }
 
 #ifdef _OPENMP
