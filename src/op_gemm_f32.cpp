@@ -627,6 +627,20 @@ bool lggpu_gemm_f32(
     bool b_trans_nk,
     float* c,
     const float* bias) {
+    // fgemm32_k64/k256 kernels have a 64-block row-decode loop (0x3e = 62);
+    // strip M > 4096 so large spatial Conv shapes never exceed rows_real=64.
+    constexpr int64_t kMaxFgemm32Rows = 4096;
+    if (m > kMaxFgemm32Rows) {
+        for (int64_t r0 = 0; r0 < m; r0 += kMaxFgemm32Rows) {
+            const int64_t mb = std::min<int64_t>(kMaxFgemm32Rows, m - r0);
+            if (!lggpu_gemm_f32_ex(
+                    mb, n, k, 1.0f, a + r0 * lda, lda, false, b, 0, b_trans_nk,
+                    0.0f, nullptr, 0, false, c + r0 * n, n, bias, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
     return lggpu_gemm_f32_ex(
         m, n, k, 1.0f, a, lda, false, b, 0, b_trans_nk,
         0.0f, nullptr, 0, false, c, n, bias, false);
