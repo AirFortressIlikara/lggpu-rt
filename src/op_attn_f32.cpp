@@ -1162,24 +1162,96 @@ bool lggpu_attn_prefill_w8a8(
                 v_bytes + static_cast<size_t>(t) * v_nb1 + static_cast<size_t>(g) * v_nb2,
                 v_f32_p + t * head_dim, head_dim, v_is_f16);
         }
+        // Contiguous-read LSX column amax (avoids 512 B stride L1 misses).
+        std::vector<float> v_amax(static_cast<size_t>(head_dim), 0.0f);
+#if defined(__loongarch_sx)
+        const __m128i abs_mask = __lsx_vreplgr2vr_w(0x7fffffff);
+        for (int64_t t = 0; t < n_kv; ++t) {
+            const float* vr = v_f32_p + t * head_dim;
+            for (int64_t d = 0; d < head_dim; d += 4) {
+                const __m128 av = reinterpret_cast<__m128>(
+                    __lsx_vand_v(reinterpret_cast<__m128i>(attn_ld_f32(vr + d)), abs_mask));
+                const __m128 mx = __lsx_vfmax_s(attn_ld_f32(v_amax.data() + d), av);
+                __lsx_vst(reinterpret_cast<__m128i>(mx), v_amax.data() + d, 0);
+            }
+        }
+#else
+        for (int64_t t = 0; t < n_kv; ++t) {
+            const float* vr = v_f32_p + t * head_dim;
+            for (int64_t d = 0; d < head_dim; ++d) {
+                const float a = std::fabs(vr[d]);
+                if (a > v_amax[static_cast<size_t>(d)]) v_amax[static_cast<size_t>(d)] = a;
+            }
+        }
+#endif
+        std::vector<float> v_inv(static_cast<size_t>(head_dim));
+        for (int64_t d = 0; d < head_dim; ++d) {
+            const float amax = v_amax[static_cast<size_t>(d)];
+            const float sc = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
+            v_sc_p[d] = sc;
+            v_inv[static_cast<size_t>(d)] = 1.0f / sc;
+        }
+        const float* v_inv_p = v_inv.data();
+        // Contiguous-read LSX 4x4-tile transpose-quantize into v_i8[head_dim, n_kv].
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for (int64_t d = 0; d < head_dim; ++d) {
-            float amax = 0.0f;
-            for (int64_t t = 0; t < n_kv; ++t) {
-                const float a = std::fabs(v_f32_p[t * head_dim + d]);
-                if (a > amax) amax = a;
+        for (int64_t d = 0; d < head_dim; d += 4) {
+#if defined(__loongarch_sx)
+            const __m128 inv_v = attn_ld_f32(v_inv_p + d);
+            const __m128i kmin = __lsx_vreplgr2vr_w(-127);
+            const __m128i kmax = __lsx_vreplgr2vr_w(127);
+            int8_t* r0 = v_i8_p + (d + 0) * n_kv;
+            int8_t* r1 = v_i8_p + (d + 1) * n_kv;
+            int8_t* r2 = v_i8_p + (d + 2) * n_kv;
+            int8_t* r3 = v_i8_p + (d + 3) * n_kv;
+            int64_t t = 0;
+            for (; t + 3 < n_kv; t += 4) {
+                auto q4 = [&](int64_t row) -> __m128i {
+                    const __m128 vv = __lsx_vfmul_s(attn_ld_f32(v_f32_p + row * head_dim + d), inv_v);
+                    const __m128i qi = __lsx_vftint_w_s(vv);
+                    return __lsx_vmax_w(kmin, __lsx_vmin_w(kmax, qi));
+                };
+                const __m128i q0 = q4(t + 0);
+                const __m128i q1 = q4(t + 1);
+                const __m128i q2 = q4(t + 2);
+                const __m128i q3 = q4(t + 3);
+                const __m128i a0 = __lsx_vilvl_w(q1, q0);
+                const __m128i a1 = __lsx_vilvh_w(q1, q0);
+                const __m128i a2 = __lsx_vilvl_w(q3, q2);
+                const __m128i a3 = __lsx_vilvh_w(q3, q2);
+                auto pack4b = [](const __m128i x) -> int32_t {
+                    const __m128i h = __lsx_vpickev_h(x, x);
+                    const __m128i b = __lsx_vpickev_b(h, h);
+                    return __lsx_vpickve2gr_w(b, 0);
+                };
+                const int32_t w0 = pack4b(__lsx_vilvl_d(a2, a0));
+                const int32_t w1 = pack4b(__lsx_vilvh_d(a2, a0));
+                const int32_t w2 = pack4b(__lsx_vilvl_d(a3, a1));
+                const int32_t w3 = pack4b(__lsx_vilvh_d(a3, a1));
+                std::memcpy(r0 + t, &w0, 4);
+                std::memcpy(r1 + t, &w1, 4);
+                std::memcpy(r2 + t, &w2, 4);
+                std::memcpy(r3 + t, &w3, 4);
             }
-            const float sc = amax > 1e-8f ? (amax / 127.0f) : 1.0f;
-            const float inv = 1.0f / sc;
-            v_sc_p[d] = sc;
-            int8_t* dst_r = v_i8_p + d * n_kv;
-            for (int64_t t = 0; t < n_kv; ++t) {
-                int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d] * inv));
-                qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
-                dst_r[t] = static_cast<int8_t>(qv);
+            for (; t < n_kv; ++t) {
+                for (int64_t dd = 0; dd < 4; ++dd) {
+                    int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * v_inv_p[d + dd]));
+                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                    v_i8_p[(d + dd) * n_kv + t] = static_cast<int8_t>(qv);
+                }
             }
+#else
+            for (int64_t dd = 0; dd < 4; ++dd) {
+                int8_t* dst_r = v_i8_p + (d + dd) * n_kv;
+                const float inv = v_inv_p[d + dd];
+                for (int64_t t = 0; t < n_kv; ++t) {
+                    int qv = static_cast<int>(std::lrintf(v_f32_p[t * head_dim + d + dd] * inv));
+                    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+                    dst_r[t] = static_cast<int8_t>(qv);
+                }
+            }
+#endif
         }
 
         // Skip outlier guard for P*V: softmax probabilities in [0,1] are bounded
