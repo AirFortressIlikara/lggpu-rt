@@ -190,6 +190,21 @@ bool lggpu_gemm_w8a8_ex(
     bool b_cache_ok,
     bool skip_outlier_guard);
 
+/* W8A8 INT8 MMA GEMM taking pre-quantized row-major int8 activations and
+ * per-row float scales (skips float->int8 quantization and outlier guard). */
+bool lggpu_gemm_w8a8_prequant_a(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const int8_t* a_i8,
+    const float* a_scale,
+    const int8_t* w_nk,
+    const float* w_scale,
+    float* out_f32,
+    const float* bias,
+    uint64_t out_va,
+    bool b_cache_ok);
+
 /* 3-stage W8A8 INT8 MMA GQA/MHA prefill attention:
  * Stacks each KV head's query group (group * seq) into big GEMMs for Q*K^T
  * and P*V, using LSX masked softmax in between.  P*V internally disables the

@@ -540,8 +540,11 @@ bool gemm_w8a8_impl(
     const float* bias,
     uint64_t out_va,
     bool b_cache_ok,
-    bool skip_outlier_guard = false) {
-    if (!a_f32 || (!w_nk && (!dequant_fn || !b_key || !w_scale_ready)) ||
+    bool skip_outlier_guard = false,
+    const int8_t* a_i8_pre = nullptr,
+    const float* a_scale_pre = nullptr) {
+    if ((!a_f32 && (!a_i8_pre || !a_scale_pre)) ||
+        (!w_nk && (!dequant_fn || !b_key || !w_scale_ready)) ||
         !w_scale || !out_f32 || m <= 0 || n <= 0 || k <= 0) {
         return false;
     }
@@ -558,19 +561,26 @@ bool gemm_w8a8_impl(
     if (!ring.acquire()) return false;
     thread_local std::vector<int8_t> q_a;
     thread_local std::vector<float> a_scale;
+    const bool use_prequant_a = (a_i8_pre != nullptr && a_scale_pre != nullptr);
     const bool use_outlier_guard =
-        !skip_outlier_guard && !lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false);
+        !use_prequant_a && !skip_outlier_guard && !lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false);
     thread_local std::vector<float> row_amax;
     thread_local std::vector<float> row_sabs;
-    q_a.resize(static_cast<size_t>(m) * k);
-    a_scale.resize(static_cast<size_t>(m));
-    if (use_outlier_guard) {
-        row_amax.resize(static_cast<size_t>(m));
-        row_sabs.resize(static_cast<size_t>(m));
-        lggpu_quant_rowwise_f32_i8_stats(
-            a_f32, q_a.data(), a_scale.data(), row_amax.data(), row_sabs.data(), m, k);
-    } else {
-        lggpu_quant_rowwise_f32_i8(a_f32, q_a.data(), a_scale.data(), m, k);
+    const int8_t* q_a_ptr = a_i8_pre;
+    const float* a_scale_ptr = a_scale_pre;
+    if (!use_prequant_a) {
+        q_a.resize(static_cast<size_t>(m) * k);
+        a_scale.resize(static_cast<size_t>(m));
+        if (use_outlier_guard) {
+            row_amax.resize(static_cast<size_t>(m));
+            row_sabs.resize(static_cast<size_t>(m));
+            lggpu_quant_rowwise_f32_i8_stats(
+                a_f32, q_a.data(), a_scale.data(), row_amax.data(), row_sabs.data(), m, k);
+        } else {
+            lggpu_quant_rowwise_f32_i8(a_f32, q_a.data(), a_scale.data(), m, k);
+        }
+        q_a_ptr = q_a.data();
+        a_scale_ptr = a_scale.data();
     }
 
     std::vector<SpikeEntry> repairs;
@@ -804,7 +814,7 @@ bool gemm_w8a8_impl(
                   out_f32, b_cache_ok, need_packed_ref, packed_tiles};
 
     if (!lggpu::rt::gemm::run_w8a8_prefill<LGGPU_RT_RING_SLOTS>(
-            m, n, k, q_a.data(), a_scale.data(), w_scale, bias, out_f32, out_va,
+            m, n, k, q_a_ptr, a_scale_ptr, w_scale, bias, out_f32, out_va,
             lggpu_blas_gemm_slots(4), false, f32_epi_enabled(), compute_scale_inline, ops, ring)) {
         return false;
     }
@@ -934,6 +944,37 @@ bool lggpu_gemm_w8a8_ex(
         m, n, k, a_f32, w_nk, w_nk, nullptr, nullptr,
         const_cast<float*>(w_scale), nullptr, out_f32, bias, out_va,
         b_cache_ok, skip_outlier_guard);
+}
+
+bool lggpu_gemm_w8a8_prequant_a(
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    const int8_t* a_i8,
+    const float* a_scale,
+    const int8_t* w_nk,
+    const float* w_scale,
+    float* out_f32,
+    const float* bias,
+    uint64_t out_va,
+    bool b_cache_ok) {
+    const int64_t mstrip = gemm_i8_mstrip(256);
+    if (mstrip >= 64 && m >= 512 && n >= 256 && out_va == 0) {
+        for (int64_t r0 = 0; r0 < m; r0 += mstrip) {
+            const int64_t mb = std::min<int64_t>(mstrip, m - r0);
+            if (!gemm_w8a8_impl(
+                    mb, n, k, nullptr, w_nk, w_nk, nullptr, nullptr,
+                    const_cast<float*>(w_scale), nullptr, out_f32 + r0 * n, bias, 0,
+                    b_cache_ok, true, a_i8 + r0 * k, a_scale + r0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return gemm_w8a8_impl(
+        m, n, k, nullptr, w_nk, w_nk, nullptr, nullptr,
+        const_cast<float*>(w_scale), nullptr, out_f32, bias, out_va,
+        b_cache_ok, true, a_i8, a_scale);
 }
 
 bool lggpu_gemm_w8a8(
