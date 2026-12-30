@@ -108,9 +108,10 @@ void quantize_x_g64_s8k(
         const float* xp = x + sbk * 256;
         for (int g = 0; g < 4; ++g) {
             const float* gp = xp + g * 64;
-            int8_t q[64];
             int32_t sum_q = 0;
             float xd = 0.0f;
+            const size_t si = (static_cast<size_t>(sbk) * 4u + static_cast<size_t>(g)) * 2u;
+            uint64_t* dst = xq64 + static_cast<size_t>(sbk) * 32u + static_cast<size_t>(g) * 8u;
 #if defined(__loongarch_sx)
             using lggpu_rt_detail::lsx_load_v4f;
             using lggpu_rt_detail::lsx_v4f;
@@ -136,11 +137,14 @@ void quantize_x_g64_s8k(
             const lggpu_rt_detail::q8k_16 b2 = lggpu_rt_detail::q8k_quant16(gp + 32, inv_v, &s2);
             const lggpu_rt_detail::q8k_16 b3 = lggpu_rt_detail::q8k_quant16(gp + 48, inv_v, &s3);
             sum_q = (s0 + s1) + (s2 + s3);
-            std::memcpy(q + 0, &b0, 16);
-            std::memcpy(q + 16, &b1, 16);
-            std::memcpy(q + 32, &b2, 16);
-            std::memcpy(q + 48, &b3, 16);
+            xsd[si + 0] = -128.0f * (static_cast<float>(sum_q) * xd);
+            xsd[si + 1] = xd;
+            for (int k4 = 0; k4 < 4; ++k4) {
+                dst[k4] = static_cast<uint64_t>(b0.w[k4]) | (static_cast<uint64_t>(b1.w[k4]) << 32);
+                dst[4 + k4] = static_cast<uint64_t>(b2.w[k4]) | (static_cast<uint64_t>(b3.w[k4]) << 32);
+            }
 #else
+            int8_t q[64];
             float amax = 0.0f;
             for (int i = 0; i < 64; ++i) {
                 const float v = std::fabs(gp[i]);
@@ -156,13 +160,8 @@ void quantize_x_g64_s8k(
                 q[i] = q8;
                 sum_q += q8;
             }
-#endif
-
-            const size_t si = (static_cast<size_t>(sbk) * 4u + static_cast<size_t>(g)) * 2u;
             xsd[si + 0] = -128.0f * (static_cast<float>(sum_q) * xd);
             xsd[si + 1] = xd;
-
-            uint64_t* dst = xq64 + static_cast<size_t>(sbk) * 32u + static_cast<size_t>(g) * 8u;
             for (int k4 = 0; k4 < 4; ++k4) {
                 uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
                 std::memcpy(&q0, q + k4 * 4, 4);
@@ -172,6 +171,7 @@ void quantize_x_g64_s8k(
                 dst[k4] = static_cast<uint64_t>(q0) | (static_cast<uint64_t>(q1) << 32);
                 dst[4 + k4] = static_cast<uint64_t>(q2) | (static_cast<uint64_t>(q3) << 32);
             }
+#endif
         }
     }
 }
