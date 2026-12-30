@@ -813,9 +813,16 @@ bool gemm_w8a8_impl(
     RtW8A8Ops ops{ring, b_key, pack_src_i8, dequant_fn, user_ctx, w_scale, m, n, bias,
                   out_f32, b_cache_ok, need_packed_ref, packed_tiles};
 
+    static const int64_t n_tile_cap = []() -> int64_t {
+        const char* env = std::getenv("LGGPU_GEMM_N_TILE_CAP");
+        if (!env || !*env) return 768;
+        const long long v = std::strtoll(env, nullptr, 10);
+        return v >= 64 ? static_cast<int64_t>(v & ~63LL) : 0;
+    }();
     if (!lggpu::rt::gemm::run_w8a8_prefill<LGGPU_RT_RING_SLOTS>(
             m, n, k, q_a_ptr, a_scale_ptr, w_scale, bias, out_f32, out_va,
-            lggpu_blas_gemm_slots(1), false, f32_epi_enabled(), compute_scale_inline, ops, ring)) {
+            lggpu_blas_gemm_slots(2), false, f32_epi_enabled(), compute_scale_inline,
+            ops, ring, n_tile_cap)) {
         return false;
     }
     if (w_scale_ready && compute_scale_inline) {
@@ -1160,7 +1167,7 @@ bool lggpu_gemm_w4a8(
     };
     RtW4A8Ops w4_ops{ring, m, n, group_size, a_f32, w_q4, w_scales, bias, out_f32, b_cache_ok};
     return lggpu::rt::gemm::run_gemm32_prefill<LGGPU_RT_RING_SLOTS>(
-        m, n, k, group_size, 0, out_f32, out_va, lggpu_blas_gemm_slots(1),
+        m, n, k, group_size, 0, out_f32, out_va, lggpu_blas_gemm_slots(2),
         false, f32_epi_enabled(), false, w4_ops, ring);
 }
 

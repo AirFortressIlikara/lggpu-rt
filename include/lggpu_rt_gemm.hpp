@@ -525,7 +525,8 @@ inline bool run_w8a8_prefill(
     bool f32_epi_ok,
     bool compute_scale_inline,
     Ops& inner_ops,
-    RingGuard& ring) {
+    RingGuard& ring,
+    int64_t n_tile_cap = 0) {
     struct W8Adapter {
         using KernelHandle = typename Ops::KernelHandle;
         Ops& inner;
@@ -588,7 +589,7 @@ inline bool run_w8a8_prefill(
         }
     } w8{inner_ops, q_a, a_scale, w_scale, bias, out_f32, m, n, {}};
     return run_gemm32_prefill<Slots>(
-        m, n, k, 0, 0, out_f32, out_va, cfg_slots, no_kdepth, f32_epi_ok,
+        m, n, k, 0, n_tile_cap, out_f32, out_va, cfg_slots, no_kdepth, f32_epi_ok,
         compute_scale_inline, w8, ring);
 }
 
