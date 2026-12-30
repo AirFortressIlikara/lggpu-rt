@@ -558,17 +558,23 @@ bool gemm_w8a8_impl(
     if (!ring.acquire()) return false;
     thread_local std::vector<int8_t> q_a;
     thread_local std::vector<float> a_scale;
+    const bool use_outlier_guard =
+        !skip_outlier_guard && !lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false);
     thread_local std::vector<float> row_amax;
     thread_local std::vector<float> row_sabs;
     q_a.resize(static_cast<size_t>(m) * k);
     a_scale.resize(static_cast<size_t>(m));
-    row_amax.resize(static_cast<size_t>(m));
-    row_sabs.resize(static_cast<size_t>(m));
-    lggpu_quant_rowwise_f32_i8_stats(
-        a_f32, q_a.data(), a_scale.data(), row_amax.data(), row_sabs.data(), m, k);
+    if (use_outlier_guard) {
+        row_amax.resize(static_cast<size_t>(m));
+        row_sabs.resize(static_cast<size_t>(m));
+        lggpu_quant_rowwise_f32_i8_stats(
+            a_f32, q_a.data(), a_scale.data(), row_amax.data(), row_sabs.data(), m, k);
+    } else {
+        lggpu_quant_rowwise_f32_i8(a_f32, q_a.data(), a_scale.data(), m, k);
+    }
 
     std::vector<SpikeEntry> repairs;
-    if (!skip_outlier_guard && !lggpu_env_flag("LGGPU_NO_OUTLIER_GUARD", false)) {
+    if (use_outlier_guard) {
         const float ratio = outlier_guard_ratio();
         const float inv_k = 1.0f / static_cast<float>(k);
         int64_t n_outlier = 0;
