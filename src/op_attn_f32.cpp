@@ -1049,13 +1049,16 @@ bool lggpu_attn_prefill_w8a8(
     }
     const int64_t m_grp_max = group * q_blk;
 
+    constexpr int64_t kScoreStripRows = 256;
+    const int64_t scores_rows_max = std::min<int64_t>(m_grp_max, kScoreStripRows);
+
     thread_local std::vector<float> q_grp, k_f32, v_f32, scores, o_grp, mask_f32;
     thread_local std::vector<int8_t> k_i8, v_i8, p_i8;
     thread_local std::vector<float> k_sc, v_sc, p_sc;
     q_grp.resize(static_cast<size_t>(m_grp_max * head_dim));
     k_f32.resize(static_cast<size_t>(n_kv * head_dim));
     v_f32.resize(static_cast<size_t>(n_kv * head_dim));
-    scores.resize(static_cast<size_t>(m_grp_max * n_kv));
+    scores.resize(static_cast<size_t>(scores_rows_max * n_kv));
     o_grp.resize(static_cast<size_t>(m_grp_max * head_dim));
     k_i8.resize(static_cast<size_t>(n_kv * head_dim));
     v_i8.resize(static_cast<size_t>(head_dim * n_kv));
@@ -1137,18 +1140,25 @@ bool lggpu_attn_prefill_w8a8(
                 }
             }
 
-            if (!lggpu_gemm_w8a8_ex(
-                    m_grp, kv_end, head_dim, q_grp_p, k_i8_p, k_sc_p, scores_p, nullptr, 0, false, false)) {
-                return false;
-            }
+            // Strip Q*K^T + fused softmax->i8 in 256-row strips (matching MSTRIP=256)
+            // so the float score strip (<= 1 MB at n_kv=1024) stays hot in L3 cache.
+            const int64_t r_step = kScoreStripRows;
+            for (int64_t r0 = 0; r0 < m_grp; r0 += r_step) {
+                const int64_t rb = std::min<int64_t>(r_step, m_grp - r0);
+                if (!lggpu_gemm_w8a8_ex(
+                        rb, kv_end, head_dim, q_grp_p + r0 * head_dim,
+                        k_i8_p, k_sc_p, scores_p, nullptr, 0, false, false)) {
+                    return false;
+                }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-            for (int64_t r = 0; r < m_grp; ++r) {
-                const int64_t qp = q0 + (r % qb);
-                float* row = scores_p + r * kv_end;
-                int8_t* qrow = p_i8_p + r * kv_end;
+                for (int64_t ri = 0; ri < rb; ++ri) {
+                    const int64_t r = r0 + ri;
+                    const int64_t qp = q0 + (r % qb);
+                    float* row = scores_p + ri * kv_end;
+                    int8_t* qrow = p_i8_p + r * kv_end;
                 const int64_t len = is_causal ? std::min<int64_t>(kv_end, qp + 1) : kv_end;
                 const float* mrow = mask_f32_p ? (mask_f32_p + qp * n_kv) : nullptr;
                 float mx = -1e38f;
@@ -1256,6 +1266,7 @@ bool lggpu_attn_prefill_w8a8(
                 p_sc_p[r] = sum > 0.0f ? (1.0f / (127.0f * sum)) : 0.0f;
                 if (len < kv_end) {
                     std::memset(qrow + len, 0, static_cast<size_t>(kv_end - len));
+                }
                 }
             }
 
